@@ -29,9 +29,6 @@ REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 source "${SCRIPT_DIR}/lib/common.sh"
 refuse_root deploy-release.sh "$@"
 
-BE_REMOTE_RE="${BE_REMOTE_RE:-InsystTech/pmli-be}"
-FE_REMOTE_RE="${FE_REMOTE_RE:-angellfeliciaa/Learning-Course-FE}"
-
 DATE=""; ROLE_ARG=""; YES_ARGS=(); POS=0; CHECK=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -56,9 +53,11 @@ start_log "${DATE}-${ROLE}$( ((CHECK)) && echo -check)"
 trap 'rc=$?; stop_sudo_keepalive; echo; if (( rc == 0 )); then log_ok "Selesai. Log: ${LOG_FILE}"; elif (( CHECK )); then log_info "Check selesai (exit ${rc}: ada yang perlu diperbaiki). Log: ${LOG_FILE}"; else log_error "Berhenti (exit ${rc}). Log: ${LOG_FILE}"; fi' EXIT
 log_info "Release ${DATE} - role ${ROLE}$( ((CHECK)) && echo ' - MODE --check (tidak mengubah apa pun)') - manifest ${MANIFEST}"
 
-unset EXPECT_COMMIT
+unset EXPECT_COMMIT EXPECT_REMOTE
 load_env_file "${MANIFEST}"
+EXPECT_REMOTE="${EXPECT_REMOTE:-}"
 [[ "${EXPECT_COMMIT:-}" =~ ^[0-9a-fA-F]{7,40}$ ]] || die "EXPECT_COMMIT di manifest wajib (hex 7-40)."
+[[ -z "${EXPECT_REMOTE}" || "${EXPECT_REMOTE}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "EXPECT_REMOTE di manifest harus berformat owner/repo (atau kosong)."
 
 # --- preflight bookkeeping ---------------------------------------------------------
 PF_OK=(); PF_FIX=(); PF_INFO=(); PF_BLOCK=0
@@ -103,9 +102,10 @@ if (( SUDO_OK )); then pf_ok "sudo -n true"
 else pf_fix "sudo meminta password (sudo -n true gagal)" "sudo -v   # lalu ulangi perintah ini" 1; fi
 (( CHECK )) || (( SUDO_OK )) || gate
 
-# git_preflight DIR REMOTE_RE - branch main, clean tree, right remote, EXPECT_COMMIT on origin/main.
+# git_preflight DIR - branch main, clean tree, origin = EXPECT_REMOTE of the manifest (empty = only printed),
+# EXPECT_COMMIT on origin/main. A failing fetch is reported and the other checks continue.
 git_preflight() {
-  local dir="$1" re="$2" br url dirty fetched=1 cur
+  local dir="$1" br url slug dirty fetched=1 cur
   log_info "[preflight] git: ${dir}"
   br="$(run_as git -C "${dir}" rev-parse --abbrev-ref HEAD 2>/dev/null || echo '?')"
   if [[ "${br}" == "main" ]]; then pf_ok "branch main"
@@ -115,11 +115,14 @@ git_preflight() {
   else pf_fix "ada perubahan pada file ter-track di ${dir}" "${OWN_PFX}git -C ${dir} status --short   # lalu git stash / git checkout -- <file>"; fi
   url="$(run_as git -C "${dir}" remote get-url origin 2>/dev/null || true)"
   log_info "[preflight] remote origin: ${url:-<tidak ada>}"
-  if [[ "${url}" =~ ${re}(\.git)?/?$ ]]; then pf_ok "remote origin = ${re}"
-  else pf_fix "remote origin bukan ${re} (${url:-kosong})" "${OWN_PFX}git -C ${dir} remote set-url origin https://github.com/${re}.git"; fi
+  slug="$(remote_slug "${url}")"
+  if [[ -z "${url}" ]]; then pf_fix "repo ini tidak punya remote origin" "periksa EXPECT_REMOTE di manifest ${MANIFEST} dan: ${OWN_PFX}git -C ${dir} remote -v"
+  elif [[ -z "${EXPECT_REMOTE}" ]]; then pf_info "remote origin = ${slug} (EXPECT_REMOTE kosong di manifest: tidak diperiksa)"
+  elif [[ "${slug}" == "$(tr 'A-Z' 'a-z' <<<"${EXPECT_REMOTE}")" ]]; then pf_ok "remote origin = ${slug} (sesuai EXPECT_REMOTE)"
+  else pf_fix "remote origin ${slug} berbeda dari EXPECT_REMOTE ${EXPECT_REMOTE} (${url})" "periksa EXPECT_REMOTE di manifest ${MANIFEST}"; fi
   log_info "[preflight] git fetch origin main ..."
-  if ! run_as timeout 60 env GIT_TERMINAL_PROMPT=0 git -C "${dir}" fetch origin main; then
-    fetched=0; pf_fix "git fetch origin main gagal (jaringan/kredensial)" "${OWN_PFX}git -C ${dir} fetch origin main"
+  if ! run_as timeout 60 env GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=15" git -C "${dir}" fetch origin main; then
+    fetched=0; pf_fix "git fetch origin main gagal atau timeout 60 detik (jaringan/kredensial/kunci SSH)" "${OWN_PFX}git -C ${dir} fetch origin main"
   fi
   if run_as git -C "${dir}" merge-base --is-ancestor "${EXPECT_COMMIT}" origin/main 2>/dev/null; then pf_ok "EXPECT_COMMIT ${EXPECT_COMMIT:0:7} ada di origin/main"
   else pf_fix "EXPECT_COMMIT ${EXPECT_COMMIT:0:7} TIDAK ada di origin/main$( ((fetched)) || echo ' (fetch gagal: ref lokal bisa usang)')" "pastikan merge ke main sudah di-push, lalu: ${OWN_PFX}git -C ${dir} fetch origin main"; fi
@@ -138,7 +141,7 @@ if [[ "${ROLE}" == "fe" ]]; then
   [[ "${OWNER}" != "root" ]] || { pf_fix "${FE_REPO} dimiliki root" "sudo chown -R $(id -un) ${FE_REPO}"; gate; }
   if (( ! SUDO_OK )) && [[ "${OWNER}" != "$(id -un)" ]]; then gate; fi
   init_privs "${OWNER}"
-  git_preflight "${FE_REPO}" "${FE_REMOTE_RE}"
+  git_preflight "${FE_REPO}"
   if run_as test -f "${FE_REPO}/.env.production" || run_as test -f "${FE_REPO}/.env.production.local"; then pf_ok ".env.production(.local) ada di ${FE_REPO}"
   else pf_fix "tidak ada .env.production di ${FE_REPO} (build akan salah URL API)" "buat ${FE_REPO}/.env.production (VITE_*; lihat .env.example di repo FE)"; fi
   if [[ -n "${FRONTEND_DIR:-}" ]]; then pf_ok "FRONTEND_DIR=${FRONTEND_DIR}"
@@ -180,7 +183,7 @@ cd "${APP}"
 ENVSET="./scripts/env-set.sh"
 
 log_info "[1/6] Preflight"
-git_preflight "${APP}" "${BE_REMOTE_RE}"
+git_preflight "${APP}"
 v="$(envv APP_ENV)"
 if [[ "${v}" == "production" ]]; then pf_ok ".env APP_ENV=production"
 else pf_fix ".env APP_ENV='${v:-<kosong>}' (harus production)" "nano ${APP}/.env   # APP_ENV=production, lalu: cd ${APP} && php artisan config:clear"; fi

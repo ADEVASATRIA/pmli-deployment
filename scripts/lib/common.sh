@@ -354,3 +354,11 @@ sudo_session() {
   trap 'stop_sudo_keepalive; exit 143' TERM
   log_ok "Sesi sudo aktif (keepalive pid ${SUDO_KEEPALIVE_PID} setiap 50 detik)."
 }
+
+# remote_slug URL - "owner/repo" (lower-case, without .git) from an SSH (git@host:owner/repo.git)
+# or HTTPS (https://[user@]host/owner/repo[.git]) git remote URL.
+remote_slug() {
+  local u="${1%/}" repo rest owner
+  u="${u%.git}"; repo="${u##*[/:]}"; rest="${u%[/:]*}"; owner="${rest##*[/:]}"
+  printf '%s/%s' "${owner}" "${repo}" | tr 'A-Z' 'a-z'
+}

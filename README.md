@@ -114,6 +114,7 @@ Tiap rilis punya folder `releases/<tanggal>/` berisi `api.conf` dan `frontend.co
 `--release FILE`, `update-api.sh` hanya menjalankan migration yang tercantum di `MIGRATIONS` (per file via `migrate --path`), memverifikasi
 `EXPECT_COMMIT` setelah pull, mem-backup `BACKUP_TABLES` (koneksi default) dan `BACKUP_LEGACY_TABLES` (koneksi `legacy`), serta menjalankan
 pre-flight upload (`MIN_UPLOAD_MB`). Migration pending di luar manifest, atau pending apa pun tanpa `--release`, menghentikan update.
+Manifest juga boleh memuat `EXPECT_REMOTE="owner/repo"` (dipakai `deploy-release.sh`: remote `origin` harus cocok; kosong = hanya dicetak).
 `update-frontend.sh --release` memeriksa `EXPECT_COMMIT`, SPA fallback/HTTPS, dan status 200 tiap `SPA_ROUTES` setelah rilis. Lihat `releases/2026-11-04/README.md`.
 Rilis yang memuat migration `ALTER ... ENGINE=InnoDB` tidak bisa di-rollback kecuali dengan me-restore dump backup (DDL MySQL tidak transaksional); jalankan di luar jam sibuk. Tabel MyISAM di-dump dengan `--lock-tables` (kunci baca singkat, user DB perlu hak `LOCK TABLES`).
 
