@@ -39,7 +39,7 @@ while [[ $# -gt 0 ]]; do
     *) case "${POS}" in 0) DATE="$1" ;; 1) ROLE_ARG="$1" ;; *) die "Too many arguments." ;; esac; POS=$((POS + 1)); shift ;;
   esac
 done
-[[ "${DATE}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || die "Usage: $0 <YYYY-MM-DD> [api|fe] [--yes] [--check]"
+valid_release_id "${DATE}" || die "Release id '${DATE}' tidak valid: pakai YYYY-MM-DD atau YYYY-MM-DD-N (mis. 2026-11-30 atau 2026-11-30-2). Usage: $0 <YYYY-MM-DD|YYYY-MM-DD-N> [api|fe] [--yes] [--check]"
 [[ -z "${ROLE_ARG}" || "${ROLE_ARG}" == "api" || "${ROLE_ARG}" == "fe" ]] || die "Role harus api atau fe."
 
 for c in git curl sudo stat timeout; do require_command "${c}"; done
@@ -53,9 +53,10 @@ start_log "${DATE}-${ROLE}$( ((CHECK)) && echo -check)"
 trap 'rc=$?; stop_sudo_keepalive; echo; if (( rc == 0 )); then log_ok "Selesai. Log: ${LOG_FILE}"; elif (( CHECK )); then log_info "Check selesai (exit ${rc}: ada yang perlu diperbaiki). Log: ${LOG_FILE}"; else log_error "Berhenti (exit ${rc}). Log: ${LOG_FILE}"; fi; stop_log' EXIT
 log_info "Release ${DATE} - role ${ROLE}$( ((CHECK)) && echo ' - MODE --check (tidak mengubah apa pun)') - manifest ${MANIFEST}"
 
-unset EXPECT_COMMIT EXPECT_REMOTE
+unset EXPECT_COMMIT EXPECT_REMOTE SMOKE_LOGIN
 load_env_file "${MANIFEST}"
-EXPECT_REMOTE="${EXPECT_REMOTE:-}"
+EXPECT_REMOTE="${EXPECT_REMOTE:-}"; SMOKE_LOGIN="${SMOKE_LOGIN:-0}"
+[[ "${SMOKE_LOGIN}" =~ ^[01]$ ]] || die "SMOKE_LOGIN di manifest harus 0 atau 1."
 [[ "${EXPECT_COMMIT:-}" =~ ^[0-9a-fA-F]{7,40}$ ]] || die "EXPECT_COMMIT di manifest wajib (hex 7-40)."
 [[ -z "${EXPECT_REMOTE}" || "${EXPECT_REMOTE}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "EXPECT_REMOTE di manifest harus berformat owner/repo (atau kosong)."
 
@@ -231,6 +232,16 @@ QS="$(sd is-active pmli-queue.service 2>/dev/null || true)"
 if [[ "${QS}" == "active" ]] && grep -q -- '--timeout=120' "${UNIT_FILE}" 2>/dev/null; then pf_ok "worker: pmli-queue active dengan --timeout=120"
 else pf_fix "worker: pmli-queue ${QS:-tidak ada}${QS:+ / unit tanpa --timeout=120}" "sudo ./scripts/setup-workers.sh   # dikerjakan otomatis oleh deploy" 0; fi
 
+# Release without migrations: the DB must already be fully migrated; any Pending stops the deploy.
+if [[ -z "${MIGRATIONS:-}" ]]; then
+  log_info "[preflight] MIGRATIONS kosong: rilis ini tanpa migration, migrate:status tidak boleh punya Pending ..."
+  if PST="$(run_as php artisan migrate:status --no-ansi 2>&1)"; then
+    mig_parse "${PST}"
+    if [[ -z "${PENDING_NAMES}" ]]; then pf_ok "migrate:status: tidak ada Pending (rilis tanpa migration)"
+    else pf_fix "ada migration Pending ($(grep -c . <<<"${PENDING_NAMES}")) padahal rilis ini tanpa migration: $(tr '\n' ' ' <<<"${PENDING_NAMES}")" "jangan deploy; periksa rilis sebelumnya / manifest. Daftar: cd ${APP} && php artisan migrate:status | grep Pending"; fi
+  else pf_fix "migrate:status gagal ($(tail -n 1 <<<"${PST}" | cut -c1-100))" "cd ${APP} && php artisan migrate:status   # periksa koneksi DB/.env"; fi
+fi
+
 if (( CHECK )); then
   log_info "[check] daftar migration pending vs manifest (dihitung pada kode SAAT INI; setelah pull daftar final dihitung ulang)"
   if ST="$(run_as php artisan migrate:status --no-ansi 2>&1)"; then
@@ -302,6 +313,19 @@ smoke "about (environment, cache, queue)"     chk_about
 smoke "queue:failed tidak bertambah"          chk_failed
 smoke "GET /up = 200"                         chk_up
 smoke "pmli-queue active"                     test "${QS}" = "active"
+if [[ "${SMOKE_LOGIN}" == "1" ]]; then
+  # read-only: no real login is attempted (empty body must fail validation = 422, never 500)
+  chk_login_route() { local n; n="$(route_count auth/login)"; log_info "  route auth/login: ${n}"; (( n > 0 )); }
+  chk_cache_store() { local v; v="$(envv CACHE_STORE | tr 'A-Z' 'a-z')"; log_info "  CACHE_STORE=${v:-<default>}"; [[ "${v}" != "array" && "${v}" != "null" ]]; }
+  chk_login_422() {
+    local b c; b="$(envv APP_URL)"; b="${b%/}"; [[ -n "${b}" ]] || return 1
+    c="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 -X POST -H 'Accept: application/json' -H 'Content-Type: application/json' -d '{}' "${b}/api/v1/auth/login" 2>/dev/null || echo 000)"
+    log_info "  POST ${b}/api/v1/auth/login (body kosong) -> HTTP ${c}"; [[ "${c}" == "422" ]]
+  }
+  smoke "route auth/login ada"                  chk_login_route
+  smoke "CACHE_STORE bukan array/null"          chk_cache_store
+  smoke "POST /api/v1/auth/login body kosong = 422" chk_login_422
+fi
 
 log_info "[6/6] Ringkasan"
 SF="$(state_dir)/${DATE}-api.env"

@@ -258,10 +258,14 @@ fix_permissions() {
   return "${rc}"
 }
 
-# release_date MANIFEST - YYYY-MM-DD from the manifest's folder (releases/<date>/x.conf), else today.
+# valid_release_id ID - YYYY-MM-DD or YYYY-MM-DD-N (N = 1..99, second release of the same day).
+valid_release_id() { [[ "${1:-}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}(-[0-9]{1,2})?$ ]]; }
+
+# release_date MANIFEST - full release id from the manifest's folder (releases/<id>/x.conf), else today.
+# (The name is historical: it returns the id incl. any -N suffix, so state files never collide.)
 release_date() {
   local d; d="$(basename "$(dirname "$(readlink -f "$1" 2>/dev/null || echo "$1")")")"
-  if [[ "${d}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then printf '%s' "${d}"; else date +%F; fi
+  if valid_release_id "${d}"; then printf '%s' "${d}"; else date +%F; fi
 }
 
 # start_log NAME - tee all further output into ~/deploy-logs/NAME-<ts>.log (0600); the console keeps

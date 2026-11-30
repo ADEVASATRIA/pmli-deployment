@@ -28,7 +28,7 @@ while [[ $# -gt 0 ]]; do
     *) case "${POS}" in 0) DATE="$1" ;; 1) ROLE_ARG="$1" ;; *) die "Too many arguments." ;; esac; POS=$((POS + 1)); shift ;;
   esac
 done
-[[ "${DATE}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || die "Usage: $0 <YYYY-MM-DD> [api|fe] [--yes]"
+valid_release_id "${DATE}" || die "Release id '${DATE}' tidak valid: pakai YYYY-MM-DD atau YYYY-MM-DD-N (mis. 2026-11-30 atau 2026-11-30-2). Usage: $0 <YYYY-MM-DD|YYYY-MM-DD-N> [api|fe] [--yes]"
 [[ -z "${ROLE_ARG}" || "${ROLE_ARG}" == "api" || "${ROLE_ARG}" == "fe" ]] || die "Role harus api atau fe."
 
 for c in git sudo stat timeout; do require_command "${c}"; done
