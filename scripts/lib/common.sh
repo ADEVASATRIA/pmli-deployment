@@ -264,15 +264,34 @@ release_date() {
   if [[ "${d}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then printf '%s' "${d}"; else date +%F; fi
 }
 
-# start_log NAME - tee all further output into ~/deploy-logs/NAME-<ts>.log (0600).
-LOG_FILE=""
+# start_log NAME - tee all further output into ~/deploy-logs/NAME-<ts>.log (0600); the console keeps
+# its colours, the log does not. Output goes through a FIFO to a background `tee | sed`, so the
+# script can wait for it: every EXIT trap of a script that calls start_log MUST end with stop_log,
+# otherwise the shell prompt can come back before the last lines are printed.
+LOG_FILE=""; TEE_PID=""
 start_log() {
-  local dir="${HOME}/deploy-logs"
+  local dir="${HOME}/deploy-logs" fifo
   install -d -m 0700 "${dir}"
   LOG_FILE="${dir}/$1-$(timestamp).log"
   ( umask 077; : > "${LOG_FILE}" )
-  exec > >(tee >(sed -u $'s/\033\\[[0-9;]*m//g' >> "${LOG_FILE}")) 2>&1   # console keeps colours, the log does not
+  fifo="$(mktemp -u "${TMPDIR:-/tmp}/pmli-log.XXXXXX")"; mkfifo -m 600 "${fifo}"
+  exec 3>&1 4>&2                                  # the real console, restored by stop_log
+  tee -a /dev/fd/3 < "${fifo}" | sed -u $'s/\033\\[[0-9;]*m//g' >> "${LOG_FILE}" &
+  TEE_PID=$!                                      # PID of the last stage: it ends only after tee flushed
+  exec > "${fifo}" 2>&1
+  rm -f -- "${fifo}"
   log_info "Log: ${LOG_FILE}"
+}
+# stop_log - put the console back, close our end of the pipe (tee then sees EOF) and wait until
+# everything has been printed and written to the log (at most ~10 s). Idempotent.
+stop_log() {
+  local i
+  [[ -n "${TEE_PID}" ]] || return 0
+  exec 1>&3 2>&4
+  for (( i = 0; i < 100; i++ )); do kill -0 "${TEE_PID}" 2>/dev/null || break; sleep 0.1; done
+  if ! kill -0 "${TEE_PID}" 2>/dev/null; then wait "${TEE_PID}" 2>/dev/null || true; fi
+  exec 3>&- 4>&-
+  TEE_PID=""
 }
 
 # state_dir - ~/deploy-state (0700); prints the path.

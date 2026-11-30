@@ -50,7 +50,7 @@ MANIFEST="${REPO_DIR}/releases/${DATE}/$([[ "${ROLE}" == "api" ]] && echo api.co
 
 (( CHECK )) || sudo_session   # one password prompt (if needed) + keepalive; --check never prompts
 start_log "${DATE}-${ROLE}$( ((CHECK)) && echo -check)"
-trap 'rc=$?; stop_sudo_keepalive; echo; if (( rc == 0 )); then log_ok "Selesai. Log: ${LOG_FILE}"; elif (( CHECK )); then log_info "Check selesai (exit ${rc}: ada yang perlu diperbaiki). Log: ${LOG_FILE}"; else log_error "Berhenti (exit ${rc}). Log: ${LOG_FILE}"; fi' EXIT
+trap 'rc=$?; stop_sudo_keepalive; echo; if (( rc == 0 )); then log_ok "Selesai. Log: ${LOG_FILE}"; elif (( CHECK )); then log_info "Check selesai (exit ${rc}: ada yang perlu diperbaiki). Log: ${LOG_FILE}"; else log_error "Berhenti (exit ${rc}). Log: ${LOG_FILE}"; fi; stop_log' EXIT
 log_info "Release ${DATE} - role ${ROLE}$( ((CHECK)) && echo ' - MODE --check (tidak mengubah apa pun)') - manifest ${MANIFEST}"
 
 unset EXPECT_COMMIT EXPECT_REMOTE

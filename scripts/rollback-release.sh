@@ -37,7 +37,7 @@ resolve_role "${ROLE_ARG}"
 WEB_USER="${WEB_USER:-www-data}"
 PHP_VERSION="${PHP_VERSION:-8.3}"
 start_log "${DATE}-rollback-${ROLE}"
-trap 'rc=$?; stop_sudo_keepalive; echo; if (( rc == 0 )); then log_ok "Selesai. Log: ${LOG_FILE}"; else log_error "Gagal (exit ${rc}). Log: ${LOG_FILE}"; fi' EXIT
+trap 'rc=$?; stop_sudo_keepalive; echo; if (( rc == 0 )); then log_ok "Selesai. Log: ${LOG_FILE}"; else log_error "Gagal (exit ${rc}). Log: ${LOG_FILE}"; fi; stop_log' EXIT
 
 if [[ "${ROLE}" == "fe" ]]; then
   SF="$(state_dir)/${DATE}-fe.env"
@@ -71,7 +71,7 @@ ask_yn "Rollback backend ke ${BEFORE_C:0:7}?" || die "Dibatalkan oleh operator. 
 
 MAINT=0
 on_fail() { if (( MAINT )); then fix_permissions || true; run_as php artisan up || log_error "GAGAL 'artisan up': cd ${APP} && sudo -u ${OWNER} php artisan up"; fi; }
-trap 'rc=$?; stop_sudo_keepalive; on_fail; echo; if (( rc == 0 )); then log_ok "Selesai. Log: ${LOG_FILE}"; else log_error "Rollback gagal (exit ${rc}) - cek log: ${LOG_FILE}"; fi' EXIT
+trap 'rc=$?; stop_sudo_keepalive; on_fail; echo; if (( rc == 0 )); then log_ok "Selesai. Log: ${LOG_FILE}"; else log_error "Rollback gagal (exit ${rc}) - cek log: ${LOG_FILE}"; fi; stop_log' EXIT
 
 cd "${APP}"
 log_info "[1/6] artisan down"; run_as php artisan down --retry=60; MAINT=1

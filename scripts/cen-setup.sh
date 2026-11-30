@@ -32,7 +32,7 @@ resolve_role api
 OWNER="$(owner_of "${APP}")"; [[ "${OWNER}" != "root" ]] || die "${APP} dimiliki root."
 init_privs "${OWNER}"
 start_log "cen-setup"
-trap 'rc=$?; stop_sudo_keepalive; echo; if (( rc == 0 )); then log_ok "Selesai. Log: ${LOG_FILE}"; else log_error "Gagal (exit ${rc}). Log: ${LOG_FILE}"; fi' EXIT
+trap 'rc=$?; stop_sudo_keepalive; echo; if (( rc == 0 )); then log_ok "Selesai. Log: ${LOG_FILE}"; else log_error "Gagal (exit ${rc}). Log: ${LOG_FILE}"; fi; stop_log' EXIT
 cd "${APP}"
 
 log_info "[1/4] Backfill course code (dry-run) ..."
