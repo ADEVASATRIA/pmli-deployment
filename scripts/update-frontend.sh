@@ -3,7 +3,7 @@
 # update-frontend.sh - build and atomically release the Vue/Vite frontend
 # (Frontend VM). Static files served by Nginx from FRONTEND_DIR.
 #
-# Usage:  ./scripts/update-frontend.sh FRONTEND_REPO_DIR [--env PATH] [--reload-nginx]
+# Usage:  ./scripts/update-frontend.sh FRONTEND_REPO_DIR [--env PATH] [--reload-nginx] [--release FILE] [--yes]
 #         ./scripts/update-frontend.sh --rollback [--env PATH]
 #
 # Paths: the web root is FRONTEND_DIR and the domain FRONTEND_DOMAIN from
@@ -25,6 +25,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 # shellcheck source=lib/common.sh
 source "${SCRIPT_DIR}/lib/common.sh"
+refuse_root update-frontend.sh "$@"
 
 ENV_FILE="${REPO_DIR}/env/frontend.env"; FE_REPO=""; ROLLBACK=0; RELOAD=0; KEEP=3; RELEASE=""
 while [[ $# -gt 0 ]]; do
@@ -33,6 +34,7 @@ while [[ $# -gt 0 ]]; do
     --rollback) ROLLBACK=1; shift ;;
     --reload-nginx) RELOAD=1; shift ;;
     --release) [[ $# -ge 2 ]] || die "--release needs a manifest file"; RELEASE="$2"; shift 2 ;;
+    --yes|-y) AUTO_YES=1; shift ;;
     -h|--help) sed -n '2,20p' "${BASH_SOURCE[0]}"; exit 0 ;;
     -*) die "Unknown option: $1" ;;
     *) [[ -z "${FE_REPO}" ]] || die "Only one repo path is accepted."; FE_REPO="${1%/}"; shift ;;
@@ -40,13 +42,16 @@ while [[ $# -gt 0 ]]; do
 done
 
 require_command sudo; require_command curl
+require_sudo_n   # fail fast instead of a hidden password prompt
 load_env_file "${ENV_FILE}"
 for v in FRONTEND_DIR FRONTEND_DOMAIN; do require_var "${v}"; done
 # Release manifest (KEY="value"): EXPECT_COMMIT, SPA_ROUTES, REQUIRE_HTTPS
 EXPECT_COMMIT=""; SPA_ROUTES=""; REQUIRE_HTTPS="0"
+STATE_DATE="$(date +%F)"
 if [[ -n "${RELEASE}" ]]; then
   unset EXPECT_COMMIT SPA_ROUTES REQUIRE_HTTPS
   load_env_file "${RELEASE}"
+  STATE_DATE="$(release_date "${RELEASE}")"
   EXPECT_COMMIT="${EXPECT_COMMIT:-}"; SPA_ROUTES="${SPA_ROUTES:-}"; REQUIRE_HTTPS="${REQUIRE_HTTPS:-0}"
   [[ -z "${EXPECT_COMMIT}" || "${EXPECT_COMMIT}" =~ ^[0-9a-fA-F]{7,40}$ ]] || die "Manifest: EXPECT_COMMIT must be a 7-40 char hex commit id."
   [[ "${REQUIRE_HTTPS}" =~ ^[01]$ ]] || die "Manifest: REQUIRE_HTTPS must be 0 or 1."
@@ -55,7 +60,7 @@ fi
 WEB="${FRONTEND_DIR%/}"
 [[ "${WEB}" != "" && "${WEB}" != "/" ]] || die "FRONTEND_DIR is unsafe: '${FRONTEND_DIR}'"
 RELEASES="$(dirname "${WEB}")/releases"
-if [[ "$(id -u)" -eq 0 ]]; then priv() { "$@"; }; else priv() { sudo "$@"; }; fi
+if [[ "$(id -u)" -eq 0 ]]; then priv() { "$@"; }; else priv() { sudo -n "$@"; }; fi
 
 # list_releases - release names, newest first (sorted by the timestamp in the name).
 list_releases() {
@@ -112,12 +117,21 @@ if [[ "$(id -un)" == "${OWNER}" ]]; then
   run_as() { "$@"; }
 else
   # login shell so the owner's PATH (nvm/fnm) is loaded
-  run_as() { sudo -H -u "${OWNER}" -- bash -lc 'cd "$1" && shift && exec "$@"' _ "${FE_REPO}" "$@"; }
+  run_as() { sudo -n -H -u "${OWNER}" -- bash -lc 'cd "$1" && shift && exec "$@"' _ "${FE_REPO}" "$@"; }
 fi
 cd "${FE_REPO}" 2>/dev/null || true
 
 # State for the failure trap
 NEW_REL=""; CONVERTED=""; SWAPPED=0
+PREV_REL=""; BEFORE_FULL=""; AFTER_FULL=""
+# write_fe_state STATUS - ~/deploy-state/<date>-fe.env (for rollback-release.sh / the report)
+write_fe_state() {
+  local f; f="$(state_dir)/${STATE_DATE}-fe.env"
+  ( umask 077
+    printf 'DATE="%s"\nROLE="fe"\nSTATUS="%s"\nFE_REPO="%s"\nBEFORE_COMMIT="%s"\nAFTER_COMMIT="%s"\nPREV_RELEASE="%s"\nNEW_RELEASE="%s"\nUPDATED="%s"\n' \
+      "${STATE_DATE}" "$1" "${FE_REPO}" "${BEFORE_FULL}" "${AFTER_FULL}" "${PREV_REL}" "$(basename "${NEW_REL:-}")" "$(date '+%F %T')" > "${f}.tmp" )
+  mv -f -- "${f}.tmp" "${f}"
+}
 on_exit() {
   local rc=$?
   if (( rc != 0 )); then
@@ -129,6 +143,7 @@ on_exit() {
     if [[ -n "${NEW_REL}" && "${NEW_REL}" == "${RELEASES}"/* && -d "${NEW_REL}" ]] && (( ! SWAPPED )); then
       priv rm -rf -- "${NEW_REL}" || true
     fi
+    if (( SWAPPED )); then write_fe_state failed-after-swap || true; fi
     log_error "Update aborted (exit ${rc}). $( ((SWAPPED)) && echo 'The new release was already live - run --rollback if needed.' || echo 'The live web root was not changed.')"
   fi
 }
@@ -169,6 +184,7 @@ check_engine node "${NODE_V}" "${ENG_NODE}"; check_engine npm "${NPM_V}" "${ENG_
 
 # 2. git pull ---------------------------------------------------------------
 BEFORE="$(run_as git rev-parse --short HEAD)"
+BEFORE_FULL="$(run_as git rev-parse HEAD)"
 BRANCH="$(run_as git rev-parse --abbrev-ref HEAD)"
 log_info "git fetch (branch ${BRANCH}) ..."
 run_as git fetch
@@ -177,12 +193,11 @@ if [[ -z "${INCOMING}" ]]; then
   log_info "No new commits upstream (HEAD ${BEFORE})."
 else
   log_info "Commits that will be pulled:"; printf '%s\n' "${INCOMING}" | sed 's/^/    /'
-  [[ -t 0 ]] || die "Confirmation needed but no terminal available."
-  read -r -p "Pull these commits into ${FE_REPO}? [y/N] " ANS
-  [[ "${ANS}" =~ ^[yY]$ ]] || die "Dibatalkan oleh operator. Tidak ada perubahan; web root tidak disentuh."
+  ask_yn "Pull these commits into ${FE_REPO}?" || die "Dibatalkan oleh operator. Tidak ada perubahan; web root tidak disentuh."
   run_as git pull --ff-only
 fi
 AFTER="$(run_as git rev-parse --short HEAD)"
+AFTER_FULL="$(run_as git rev-parse HEAD)"
 log_ok "Commit: ${BEFORE} -> ${AFTER}"
 if [[ -n "${EXPECT_COMMIT}" ]]; then
   run_as git merge-base --is-ancestor "${EXPECT_COMMIT}" HEAD \
@@ -236,6 +251,7 @@ log_ok "dist validated (index.html + assets)."
 
 # 6. Atomic release ---------------------------------------------------------------
 STAMP="$(timestamp)"; NEW_REL="${RELEASES}/${STAMP}"
+PREV_REL="$(current_release)"
 priv install -d -m 0755 "${RELEASES}"
 priv install -d -m 0755 "${NEW_REL}"
 priv cp -a -- "${DIST}/." "${NEW_REL}/"
@@ -249,6 +265,7 @@ if [[ -e "${WEB}" && ! -L "${WEB}" ]]; then
   log_warn "ONE-TIME CONVERSION: ${WEB} is a real directory. It will be moved to ${RELEASES}/initial-${STAMP} and replaced by a symlink."
   log_warn "There is a gap of milliseconds between the two steps (a directory cannot be atomically replaced by a symlink); later releases are fully atomic."
   CONVERTED="initial-${STAMP}"
+  PREV_REL="${CONVERTED}"
   priv mv -- "${WEB}" "${RELEASES}/${CONVERTED}"
   priv ln -s "${RELEASES}/${STAMP}" "${WEB}"
   SWAPPED=1
@@ -256,6 +273,7 @@ else
   swap_to "${STAMP}"; SWAPPED=1
 fi
 log_ok "Web root ${WEB} -> ${NEW_REL}"
+write_fe_state swapped
 
 # Keep only the newest ${KEEP} releases (never the active one).
 ACTIVE="$(current_release)"
@@ -288,4 +306,5 @@ done
 [[ -z "${ROUTE_FAIL}" ]] || die "SPA route check failed for:${ROUTE_FAIL}. Roll back with: ./scripts/update-frontend.sh --rollback"
 CODE="$(http_code -H "Host: ${FRONTEND_DOMAIN}" http://127.0.0.1/)"
 [[ "${CODE}" =~ ^[23] ]] || log_warn "Main page returned HTTP ${CODE}. Roll back with: ./scripts/update-frontend.sh --rollback"
+write_fe_state done
 log_ok "Frontend update finished."

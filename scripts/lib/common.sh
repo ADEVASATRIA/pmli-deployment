@@ -200,3 +200,157 @@ show_disk() {
 os_field() {
   ( . /etc/os-release 2>/dev/null && printf '%s' "${!1:-}" )
 }
+
+# =============================================================================
+# Release/deploy helpers (update-api.sh, deploy-release.sh, rollback-release.sh,
+# cen-setup.sh, setup-workers.sh). Safe on slow consoles: no pager, no hidden
+# sudo password prompt, bounded systemd calls.
+# =============================================================================
+export SYSTEMD_PAGER=cat PAGER=cat
+
+# sd ARGS / jd ARGS - systemctl / journalctl that never page and never hang.
+sd() { timeout 15 systemctl --no-pager "$@"; }
+jd() { timeout 15 journalctl --no-pager "$@"; }
+
+# require_sudo_n - fail fast (instead of hanging on a password prompt).
+require_sudo_n() {
+  [[ "$(id -u)" -eq 0 ]] && return 0
+  sudo -n true 2>/dev/null || die "sudo meminta password (sudo -n true gagal). Jalankan 'sudo -v' dulu lalu ulangi, atau beri NOPASSWD untuk user deploy."
+}
+
+# init_privs OWNER - defines run_as (as the folder OWNER) and priv (as root), both with sudo -n.
+init_privs() {
+  local owner="$1"
+  if [[ "$(id -un)" == "${owner}" ]]; then run_as() { "$@"; }; else run_as() { sudo -n -H -u "${owner}" -- "$@"; }; fi
+  if [[ "$(id -u)" -eq 0 ]]; then priv() { "$@"; }; else priv() { sudo -n "$@"; }; fi
+}
+
+# ask_yn PROMPT - y/N; auto-yes when AUTO_YES=1 (--yes); dies without a terminal.
+AUTO_YES="${AUTO_YES:-0}"
+ask_yn() {
+  local ans
+  if [[ "${AUTO_YES}" == "1" ]]; then log_info "$1 -> y (--yes)"; return 0; fi
+  [[ -t 0 ]] || die "Confirmation needed but no terminal available."
+  read -r -p "$1 [y/N] " ans; [[ "${ans}" =~ ^[yY]$ ]]
+}
+
+# envv KEY - value of KEY from ENV_TXT (the Laravel .env text read as the app owner).
+envv() {
+  local line val
+  line="$(printf '%s\n' "${ENV_TXT}" | grep -E "^[[:space:]]*$1=" | tail -n 1 || true)"
+  val="${line#*=}"; val="${val%$'\r'}"
+  if [[ "${val}" =~ ^\"(.*)\"$ || "${val}" =~ ^\'(.*)\'$ ]]; then val="${BASH_REMATCH[1]}"; fi
+  printf '%s' "${val}"
+}
+
+# fix_permissions - needs APP OWNER WEB_USER and priv: storage + bootstrap/cache must stay
+# usable by PHP-FPM (owner = deploy user, group = WEB_USER, group rwX, setgid dirs).
+fix_permissions() {
+  local d rc=0
+  for d in "${APP}/storage" "${APP}/bootstrap/cache"; do
+    [[ -d "${d}" ]] || continue
+    priv chown -R "${OWNER}:${WEB_USER}" "${d}" || rc=1
+    priv chmod -R ug+rwX "${d}" || rc=1
+    priv find "${d}" -type d -exec chmod g+s {} + || rc=1
+  done
+  (( rc == 0 )) && log_ok "Permissions fixed (storage, bootstrap/cache: ${OWNER}:${WEB_USER}, ug+rwX, setgid dirs)." \
+    || log_warn "fix_permissions had errors; check ownership of ${APP}/storage and ${APP}/bootstrap/cache."
+  return "${rc}"
+}
+
+# release_date MANIFEST - YYYY-MM-DD from the manifest's folder (releases/<date>/x.conf), else today.
+release_date() {
+  local d; d="$(basename "$(dirname "$(readlink -f "$1" 2>/dev/null || echo "$1")")")"
+  if [[ "${d}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then printf '%s' "${d}"; else date +%F; fi
+}
+
+# start_log NAME - tee all further output into ~/deploy-logs/NAME-<ts>.log (0600).
+LOG_FILE=""
+start_log() {
+  local dir="${HOME}/deploy-logs"
+  install -d -m 0700 "${dir}"
+  LOG_FILE="${dir}/$1-$(timestamp).log"
+  ( umask 077; : > "${LOG_FILE}" )
+  exec > >(tee >(sed -u $'s/\033\\[[0-9;]*m//g' >> "${LOG_FILE}")) 2>&1   # console keeps colours, the log does not
+  log_info "Log: ${LOG_FILE}"
+}
+
+# state_dir - ~/deploy-state (0700); prints the path.
+state_dir() { install -d -m 0700 "${HOME}/deploy-state"; printf '%s' "${HOME}/deploy-state"; }
+
+# kv_get FILE KEY - value of KEY="value" in a state file (empty if absent); never sources the file.
+kv_get() { if [[ -f "$1" ]]; then sed -n "s/^$2=\"\\(.*\\)\"\$/\\1/p" "$1" | tail -n 1; fi; }
+
+# resolve_role [api|fe] - needs SCRIPT_DIR. Loads env/api.env and env/frontend.env (when present)
+# and sets ROLE, APP (APP_DIR) and FE_REPO (FRONTEND_REPO_DIR). Role is auto-detected: api when
+# APP/artisan exists, fe when FRONTEND_REPO_DIR is a git checkout.
+resolve_role() {
+  local root; root="$(cd "${SCRIPT_DIR}/.." && pwd)"
+  if [[ -f "${root}/env/api.env" ]]; then load_env_file "${root}/env/api.env"; fi
+  if [[ -f "${root}/env/frontend.env" ]]; then load_env_file "${root}/env/frontend.env"; fi
+  APP="${APP_DIR:-/var/www/pmli-backend}"; APP="${APP%/}"
+  FE_REPO="${FRONTEND_REPO_DIR:-}"; FE_REPO="${FE_REPO%/}"
+  ROLE="${1:-}"
+  if [[ -z "${ROLE}" ]]; then
+    if [[ -f "${APP}/artisan" ]]; then ROLE=api
+    elif [[ -n "${FE_REPO}" && -d "${FE_REPO}/.git" ]]; then ROLE=fe
+    else die "Role tidak terdeteksi (tidak ada ${APP}/artisan dan FRONTEND_REPO_DIR kosong/bukan repo git). Beri argumen api atau fe."; fi
+  fi
+  [[ "${ROLE}" == "api" || "${ROLE}" == "fe" ]] || die "Role harus api atau fe."
+}
+
+# --- invocation / portability helpers --------------------------------------------
+# refuse_root NAME ARGS... - the release scripts run as the deploy user and use `sudo -n` for
+# root steps; ~/deploy-logs, ~/deploy-state and ~/backups must all be the deploy user's.
+refuse_root() {
+  local n="$1"; shift
+  if [[ "$(id -u)" -eq 0 ]]; then die "Jalankan tanpa sudo: ./scripts/${n} $*"; fi
+}
+
+# owner_of PATH - owning user (GNU or BSD stat).
+owner_of() { stat -c '%U' "$1" 2>/dev/null || stat -f '%Su' "$1"; }
+
+# sched_where USER... - where a `schedule:run` entry lives (crontab of one of USERs, or /etc/cron.d); rc 1 if none.
+sched_where() {
+  local u ct
+  for u in "$@"; do
+    ct="$(timeout 15 sudo -n crontab -l -u "${u}" 2>/dev/null || true)"
+    if grep -q 'schedule:run' <<<"${ct}"; then printf 'crontab %s' "${u}"; return 0; fi
+  done
+  if grep -qsr 'schedule:run' /etc/cron.d 2>/dev/null; then printf '/etc/cron.d'; return 0; fi
+  return 1
+}
+
+# mig_parse STATUS_TEXT - sets RAN_NAMES and PENDING_NAMES from `artisan migrate:status` output.
+mig_parse() {
+  RAN_NAMES="$(printf '%s\n' "$1" | awk '$NF=="Ran" {print $1}')"
+  PENDING_NAMES="$(printf '%s\n' "$1" | awk '$NF=="Pending" {print $1}')"
+}
+
+# --- sudo session (non-root, non --check runs) -------------------------------------------
+SUDO_KEEPALIVE_PID=""
+# stop_sudo_keepalive - kill the background refresher (idempotent; also called from EXIT traps).
+stop_sudo_keepalive() {
+  if [[ -n "${SUDO_KEEPALIVE_PID}" ]]; then
+    pkill -P "${SUDO_KEEPALIVE_PID}" 2>/dev/null || true   # its current `sleep`
+    kill "${SUDO_KEEPALIVE_PID}" 2>/dev/null || true
+    SUDO_KEEPALIVE_PID=""
+  fi
+}
+# sudo_session - when `sudo -n true` fails, ask for the password ONCE (`sudo -v`, the only password
+# prompt of the run); then refresh the sudo timestamp every 50s in the background until the script
+# ends (EXIT/INT/TERM). Does nothing as root. Dies without a terminal when a password is needed.
+sudo_session() {
+  [[ "$(id -u)" -ne 0 ]] || return 0
+  if ! sudo -n true 2>/dev/null; then
+    [[ -t 0 ]] || die "sudo meminta password dan tidak ada terminal. Jalankan 'sudo -v' dulu lalu ulangi."
+    log_info "sudo memerlukan password (ini satu-satunya prompt password)."
+    sudo -v || die "sudo -v gagal."
+  fi
+  local parent=$$   # the loop also ends by itself when this script is gone (e.g. kill -9)
+  ( while kill -0 "${parent}" 2>/dev/null; do sudo -n -v 2>/dev/null || exit 0; sleep "${SUDO_KEEPALIVE_INTERVAL:-50}"; done ) 2>/dev/null &
+  SUDO_KEEPALIVE_PID=$!
+  trap 'stop_sudo_keepalive; exit 130' INT
+  trap 'stop_sudo_keepalive; exit 143' TERM
+  log_ok "Sesi sudo aktif (keepalive pid ${SUDO_KEEPALIVE_PID} setiap 50 detik)."
+}

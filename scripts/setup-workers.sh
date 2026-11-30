@@ -11,11 +11,13 @@
 #    root or in /etc/cron.d, creates /etc/cron.d/pmli-scheduler (every minute,
 #    as WEB_USER).
 # 2. Queue worker: writes /etc/systemd/system/pmli-queue.service (queue:work on
-#    the `database` connection, queues cen,default), then enable --now.
+#    the `database` connection, queues cen,default, --timeout=120), then enable --now.
+#    retry_after of the queue connection (DB_QUEUE_RETRY_AFTER, default 90) must be > 120.
 # OWNER = owner of APP_DIR (as in update-api.sh). Never prints .env values
 # (only QUEUE_CONNECTION / CACHE_STORE, which are not secret).
 # =============================================================================
 set -Eeuo pipefail
+export SYSTEMD_PAGER=cat PAGER=cat   # never open a pager (hangs on slow consoles)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/common.sh
@@ -46,18 +48,24 @@ do_it() { if (( DRY )); then log_info "[dry-run] would run: $*"; else "$@"; fi; 
 RC=0
 
 # --- 0. Sanity: the worker runs as WEB_USER -----------------------------------
-sudo -n -u "${WEB_USER}" test -r "${APP}/.env" || { log_warn "${WEB_USER} cannot read ${APP}/.env - the worker would crash-loop."; RC=1; }
-sudo -n -u "${WEB_USER}" test -w "${APP}/storage" || { log_warn "${WEB_USER} cannot write ${APP}/storage - fix permissions (update-api.sh does it) before relying on the worker."; RC=1; }
+log_info "[1/4] Sanity checks (web user can read .env and write storage) ..."
+timeout 15 sudo -n -u "${WEB_USER}" test -r "${APP}/.env" || { log_warn "${WEB_USER} cannot read ${APP}/.env - the worker would crash-loop."; RC=1; }
+timeout 15 sudo -n -u "${WEB_USER}" test -w "${APP}/storage" || { log_warn "${WEB_USER} cannot write ${APP}/storage - fix permissions (update-api.sh does it) before relying on the worker."; RC=1; }
 for k in QUEUE_CONNECTION CACHE_STORE; do
   v="$(grep -E "^[[:space:]]*${k}=" "${APP}/.env" | tail -n 1 | cut -d= -f2- | tr -d '"'"'"'\r' || true)"
   log_info "${k}=${v:-<not set>}"
   if [[ "${k}" == "QUEUE_CONNECTION" && "${v}" != "database" ]]; then log_warn "QUEUE_CONNECTION is not 'database'; the unit below runs 'queue:work database'."; fi
 done
 
+RA="$(grep -E '^[[:space:]]*DB_QUEUE_RETRY_AFTER=' "${APP}/.env" | tail -n 1 | cut -d= -f2- | tr -d '"'"'"'\r' || true)"
+if [[ "${RA}" =~ ^[0-9]+$ ]] && (( RA > 120 )); then log_info "DB_QUEUE_RETRY_AFTER=${RA} (> --timeout 120): OK"
+else log_warn "DB_QUEUE_RETRY_AFTER=${RA:-<unset, default 90>} must be > 120 (worker --timeout=120) or jobs can run twice; set it in ${APP}/.env."; fi
+
 # --- 1. Scheduler ----------------------------------------------------------------
+log_info "[2/4] Scheduler: looking for schedule:run in crontabs and /etc/cron.d ..."
 FOUND=""
 for u in "${OWNER}" "${WEB_USER}" root; do
-  ct="$(crontab -l -u "${u}" 2>/dev/null || true)"
+  ct="$(timeout 15 crontab -l -u "${u}" 2>/dev/null || true)"
   if grep -q 'schedule:run' <<<"${ct}"; then FOUND="${FOUND} crontab:${u}"; fi
 done
 CRON_HITS="$(grep -rls 'schedule:run' /etc/cron.d 2>/dev/null || true)"
@@ -80,6 +88,7 @@ else
 fi
 
 # --- 2. Queue worker (systemd) ---------------------------------------------------
+log_info "[3/4] Queue worker: preparing pmli-queue.service ..."
 UNIT="/etc/systemd/system/pmli-queue.service"
 UNIT_TXT="[Unit]
 Description=PMLI Laravel queue worker
@@ -89,7 +98,7 @@ Wants=network-online.target
 [Service]
 User=${WEB_USER}
 WorkingDirectory=${APP}
-ExecStart=${PHP_BIN} artisan queue:work database --queue=cen,default --sleep=3 --tries=3 --backoff=60 --max-time=3600 --memory=256
+ExecStart=${PHP_BIN} artisan queue:work database --queue=cen,default --sleep=3 --tries=3 --backoff=60 --max-time=3600 --memory=256 --timeout=120
 Restart=always
 RestartSec=5
 StandardOutput=journal
@@ -112,17 +121,19 @@ else
     log_ok "Wrote ${UNIT}."
   fi
 fi
-WAS_ACTIVE=0; systemctl is-active --quiet pmli-queue.service 2>/dev/null && WAS_ACTIVE=1
-do_it systemctl daemon-reload
-do_it systemctl enable --now pmli-queue.service
-if (( CHANGED && WAS_ACTIVE )); then do_it systemctl restart pmli-queue.service; fi
+WAS_ACTIVE=0; sd is-active --quiet pmli-queue.service 2>/dev/null && WAS_ACTIVE=1
+log_info "[3/4] systemd: daemon-reload, enable --now pmli-queue ..."
+do_it sd daemon-reload
+do_it sd enable --now pmli-queue.service
+if (( CHANGED && WAS_ACTIVE )); then do_it sd restart pmli-queue.service; fi
 
 WORKER_STATUS="(dry-run)"
 if (( ! DRY )); then
+  log_info "[4/4] Waiting 3s, then checking status and journal ..."
   sleep 3
-  WORKER_STATUS="$(systemctl is-active pmli-queue.service 2>/dev/null || true)"
+  WORKER_STATUS="$(sd is-active pmli-queue.service 2>/dev/null || true)"
   log_info "systemctl is-active pmli-queue: ${WORKER_STATUS}"
-  log_info "Last 10 journal lines:"; journalctl -u pmli-queue -n 10 --no-pager 2>/dev/null | sed 's/^/    /' || true
+  log_info "Last 10 journal lines:"; jd -u pmli-queue -n 10 2>/dev/null | sed 's/^/    /' || true
   [[ "${WORKER_STATUS}" == "active" ]] || { log_warn "pmli-queue is not active."; RC=1; }
 fi
 
@@ -131,7 +142,7 @@ echo
 log_info "=== setup-workers.sh summary ==="
 log_info "Scheduler:  ${SCHED_STATUS}"
 log_info "Worker:     pmli-queue.service -> ${WORKER_STATUS}"
-log_info "Check later:  systemctl status pmli-queue   |   journalctl -u pmli-queue -n 50"
+log_info "Check later:  systemctl status --no-pager pmli-queue   |   journalctl --no-pager -u pmli-queue -n 50"
 log_info "              cat ${CRON_FILE}   |   grep CRON /var/log/syslog | tail"
 (( RC == 0 )) && log_ok "Done." || log_warn "Done with warnings (see above)."
 exit "${RC}"
