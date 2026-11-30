@@ -312,8 +312,13 @@ resolve_role() {
   ROLE="${1:-}"
   if [[ -z "${ROLE}" ]]; then
     if [[ -f "${APP}/artisan" ]]; then ROLE=api
-    elif [[ -n "${FE_REPO}" && -d "${FE_REPO}/.git" ]]; then ROLE=fe
-    else die "Role tidak terdeteksi (tidak ada ${APP}/artisan dan FRONTEND_REPO_DIR kosong/bukan repo git). Beri argumen api atau fe."; fi
+    else
+      [[ -n "${FE_REPO}" ]] || detect_fe_repo "${root}/env/frontend.env" || true
+      if [[ -n "${FE_REPO}" && -d "${FE_REPO}/.git" ]]; then ROLE=fe
+      else die "Role tidak terdeteksi (tidak ada ${APP}/artisan; repo frontend tidak ditemukan). Perbaiki: ./scripts/env-set.sh --fe FRONTEND_REPO_DIR <path-repo-frontend>   (atau beri argumen api|fe)"; fi
+    fi
+  elif [[ "${ROLE}" == "fe" && -z "${FE_REPO}" ]]; then
+    detect_fe_repo "${root}/env/frontend.env" || true
   fi
   [[ "${ROLE}" == "api" || "${ROLE}" == "fe" ]] || die "Role harus api atau fe."
 }
@@ -380,4 +385,33 @@ remote_slug() {
   local u="${1%/}" repo rest owner
   u="${u%.git}"; repo="${u##*[/:]}"; rest="${u%[/:]*}"; owner="${rest##*[/:]}"
   printf '%s/%s' "${owner}" "${repo}" | tr 'A-Z' 'a-z'
+}
+
+# detect_fe_repo [ENV_FILE] - for when FRONTEND_REPO_DIR is not set. Tries, in order:
+#   (a) another key in env/frontend.env whose name contains REPO/SRC/SOURCE/PROJECT and whose
+#       value is a git checkout (the keys that really exist on the server are not known here),
+#   (b) $HOME/Learning-Course-FE,
+#   (c) the first directory in $HOME that is a git repo with a package.json mentioning "vite".
+# Sets FE_REPO (and exports FRONTEND_REPO_DIR); returns 1 when nothing is found.
+detect_fe_repo() {
+  local envf="${1:-}" cand="" k v d
+  if [[ -n "${envf}" && -f "${envf}" ]]; then
+    while IFS='=' read -r k v; do
+      k="${k//[[:space:]]/}"
+      [[ "${k}" =~ ^[A-Z_]*(REPO|SRC|SOURCE|PROJECT)[A-Z_]*$ ]] || continue
+      v="${v%$'\r'}"; v="${v#\"}"; v="${v%\"}"; v="${v#\'}"; v="${v%\'}"; v="${v%/}"
+      if [[ "${v}" == /* && -d "${v}/.git" ]]; then cand="${v}"; break; fi
+    done < <(grep -E '^[[:space:]]*[A-Z_]+=' "${envf}" || true)
+  fi
+  if [[ -z "${cand}" && -d "${HOME}/Learning-Course-FE/.git" ]]; then cand="${HOME}/Learning-Course-FE"; fi
+  if [[ -z "${cand}" ]]; then
+    for d in "${HOME}"/*/; do
+      d="${d%/}"
+      if [[ -d "${d}/.git" && -f "${d}/package.json" ]] && grep -q '"vite"' "${d}/package.json" 2>/dev/null; then cand="${d}"; break; fi
+    done
+  fi
+  [[ -n "${cand}" ]] || return 1
+  FE_REPO="${cand}"; export FRONTEND_REPO_DIR="${cand}"
+  log_info "FRONTEND_REPO_DIR otomatis: ${cand} (tambahkan ke env/frontend.env agar permanen)"
+  log_info "  satu baris: ./scripts/env-set.sh --fe FRONTEND_REPO_DIR ${cand}"
 }

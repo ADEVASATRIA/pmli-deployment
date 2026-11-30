@@ -134,7 +134,7 @@ git_preflight() {
 # =============================================================================
 if [[ "${ROLE}" == "fe" ]]; then
   if [[ -z "${FE_REPO}" || ! -d "${FE_REPO}/.git" ]]; then
-    pf_fix "FRONTEND_REPO_DIR kosong atau bukan repo git" "nano ${REPO_DIR}/env/frontend.env   # isi FRONTEND_REPO_DIR=/home/ecustomer/Learning-Course-FE"
+    pf_fix "FRONTEND_REPO_DIR kosong dan tidak ketemu otomatis (atau bukan repo git)" "./scripts/env-set.sh --fe FRONTEND_REPO_DIR <path-repo-frontend>"
     gate
   fi
   OWNER="$(owner_of "${FE_REPO}")"; OWN_PFX=""; [[ "${OWNER}" == "$(id -un)" ]] || OWN_PFX="sudo -u ${OWNER} "

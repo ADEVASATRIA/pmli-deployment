@@ -9,7 +9,9 @@
 # Paths: the web root is FRONTEND_DIR and the domain FRONTEND_DOMAIN from
 # env/frontend.env - the same values scripts/06-update-frontend-nginx.sh uses.
 # The frontend REPO path is not defined anywhere in this repo, so it is a required
-# argument (or FRONTEND_REPO_DIR in env/frontend.env); nothing is guessed.
+# argument or FRONTEND_REPO_DIR in env/frontend.env; when both are missing it is looked up
+# (another repo key in env/frontend.env, $HOME/Learning-Course-FE, first vite git repo in $HOME)
+# and printed, never silently assumed (make it permanent: ./scripts/env-set.sh --fe FRONTEND_REPO_DIR <path>).
 #
 # git / node / npm run as the OWNER of the repo folder (never root); only the
 # release copy, symlink swap, cleanup and Nginx steps use sudo.
@@ -108,7 +110,9 @@ if (( ROLLBACK )); then
 fi
 
 # --- Normal update ---------------------------------------------------------
-[[ -n "${FE_REPO:-${FRONTEND_REPO_DIR:-}}" ]] || die "Frontend repo path required: pass it as an argument (or set FRONTEND_REPO_DIR in env/frontend.env)."
+if [[ -z "${FE_REPO:-${FRONTEND_REPO_DIR:-}}" ]]; then
+  detect_fe_repo "${ENV_FILE}" || die "Path repo frontend tidak ketemu. Beri sebagai argumen, atau: ./scripts/env-set.sh --fe FRONTEND_REPO_DIR <path-repo-frontend>"
+fi
 FE_REPO="${FE_REPO:-${FRONTEND_REPO_DIR}}"; FE_REPO="${FE_REPO%/}"
 [[ -d "${FE_REPO}/.git" && -f "${FE_REPO}/package.json" ]] || die "${FE_REPO} is not a frontend git repo (.git/package.json missing)."
 OWNER="$(stat -c '%U' "${FE_REPO}")"
