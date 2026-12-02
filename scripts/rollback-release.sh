@@ -32,8 +32,13 @@ valid_release_id "${DATE}" || die "Release id '${DATE}' tidak valid: pakai YYYY-
 [[ -z "${ROLE_ARG}" || "${ROLE_ARG}" == "api" || "${ROLE_ARG}" == "fe" ]] || die "Role harus api atau fe."
 
 for c in git sudo stat timeout; do require_command "${c}"; done
-sudo_session   # one password prompt (if needed) + keepalive
 resolve_role "${ROLE_ARG}"
+_mf="$([[ "${ROLE}" == "api" ]] && echo api.conf || echo frontend.conf)"
+if [[ ! -f "${SCRIPT_DIR}/../releases/${DATE}/${_mf}" ]] && compgen -G "${SCRIPT_DIR}/../releases/${DATE}/*.conf" >/dev/null; then
+  log_info "Rilis ${DATE} tidak punya bagian $([[ "${ROLE}" == "api" ]] && echo API || echo frontend): tidak ada yang di-rollback di VM ini."
+  exit 0
+fi
+sudo_session   # one password prompt (if needed) + keepalive
 WEB_USER="${WEB_USER:-www-data}"
 PHP_VERSION="${PHP_VERSION:-8.3}"
 start_log "${DATE}-rollback-${ROLE}"

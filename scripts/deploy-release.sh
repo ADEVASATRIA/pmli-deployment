@@ -46,7 +46,14 @@ for c in git curl sudo stat timeout; do require_command "${c}"; done
 resolve_role "${ROLE_ARG}"
 WEB_USER="${WEB_USER:-www-data}"
 MANIFEST="${REPO_DIR}/releases/${DATE}/$([[ "${ROLE}" == "api" ]] && echo api.conf || echo frontend.conf)"
-[[ -f "${MANIFEST}" ]] || die "Manifest tidak ada: ${MANIFEST}"
+if [[ ! -f "${MANIFEST}" ]]; then
+  # A release for the other role only (e.g. API-only release on the Frontend VM): not an error.
+  if [[ -d "${REPO_DIR}/releases/${DATE}" ]] && compgen -G "${REPO_DIR}/releases/${DATE}/*.conf" >/dev/null; then
+    log_info "Rilis ${DATE} tidak punya bagian $([[ "${ROLE}" == "api" ]] && echo API || echo frontend) (tidak ada $(basename "${MANIFEST}")): tidak ada yang perlu dikerjakan di VM ini."
+    exit 0
+  fi
+  die "Manifest tidak ada: ${MANIFEST}"
+fi
 
 (( CHECK )) || sudo_session   # one password prompt (if needed) + keepalive; --check never prompts
 start_log "${DATE}-${ROLE}$( ((CHECK)) && echo -check)"
