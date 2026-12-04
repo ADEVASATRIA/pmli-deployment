@@ -238,6 +238,8 @@ else pf_fix "scheduler: tidak ada 'schedule:run' di crontab ${OWNER}/${WEB_USER}
 QS="$(sd is-active pmli-queue.service 2>/dev/null || true)"
 if [[ "${QS}" == "active" ]] && grep -q -- '--timeout=120' "${UNIT_FILE}" 2>/dev/null; then pf_ok "worker: pmli-queue active dengan --timeout=120"
 else pf_fix "worker: pmli-queue ${QS:-tidak ada}${QS:+ / unit tanpa --timeout=120}" "sudo ./scripts/setup-workers.sh   # dikerjakan otomatis oleh deploy" 0; fi
+if grep -q -- 'pmli-v2' "${UNIT_FILE}" 2>/dev/null; then pf_ok "worker: unit memuat antrean pmli-v2"
+else pf_fix "worker: unit pmli-queue belum memuat antrean pmli-v2 (antrean default BE)" "sudo ./scripts/setup-workers.sh   # dikerjakan otomatis oleh deploy" 0; fi
 
 # Release without migrations: the DB must already be fully migrated; any Pending stops the deploy.
 if [[ -z "${MIGRATIONS:-}" ]]; then
@@ -288,8 +290,14 @@ log_info "[4/6] Worker (pmli-queue) dan scheduler ..."
 NEED_WORKERS=0
 if ! sd is-active --quiet pmli-queue.service 2>/dev/null; then log_info "pmli-queue belum aktif -> setup-workers.sh"; NEED_WORKERS=1
 elif ! grep -q -- '--timeout=120' "${UNIT_FILE}" 2>/dev/null; then log_info "unit pmli-queue belum memakai --timeout=120 -> setup-workers.sh"; NEED_WORKERS=1
+elif ! grep -q -- 'pmli-v2' "${UNIT_FILE}" 2>/dev/null; then log_info "unit pmli-queue belum memuat antrean pmli-v2 -> setup-workers.sh"; NEED_WORKERS=1
 elif [[ -z "${SCHED_AT}" ]]; then log_info "scheduler belum ada -> setup-workers.sh"; NEED_WORKERS=1; fi
-if (( NEED_WORKERS )); then priv env WEB_USER="${WEB_USER}" "${SCRIPT_DIR}/setup-workers.sh" "${APP}"; fi
+if (( NEED_WORKERS )); then priv env WEB_USER="${WEB_USER}" "${SCRIPT_DIR}/setup-workers.sh" "${APP}" || log_warn "setup-workers.sh selesai dengan peringatan (lihat di atas)."; fi
+WORKER_V2=1
+if ! grep -q -- 'pmli-v2' "${UNIT_FILE}" 2>/dev/null; then
+  WORKER_V2=0
+  log_warn "PERINGATAN: unit ${UNIT_FILE} belum memuat antrean pmli-v2 - job Payment/email TIDAK diproses. Jalankan: sudo ./scripts/setup-workers.sh"
+fi
 run_as php artisan queue:restart || log_warn "queue:restart gagal (non-fatal)."
 QS="inactive"; for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do QS="$(sd is-active pmli-queue.service 2>/dev/null || true)"; [[ "${QS}" == "active" ]] && break; sleep 1; done
 log_info "systemctl is-active pmli-queue: ${QS}"
@@ -340,7 +348,7 @@ echo "  Commit:     $(kv_get "${SF}" BEFORE_COMMIT | cut -c1-7) -> $(kv_get "${S
 echo "  Migration:  $(kv_get "${SF}" MIGRATED | wc -w | tr -d ' ') dijalankan"
 echo "  Backup:     $(kv_get "${SF}" BACKUP_DEFAULT)"
 echo "              $(kv_get "${SF}" BACKUP_LEGACY)"
-echo "  Worker:     pmli-queue ${QS}"
+echo "  Worker:     pmli-queue ${QS}$( ((WORKER_V2)) && echo ' (antrean pmli-v2 OK)' || echo ' - BELUM memuat pmli-v2! Jalankan: sudo ./scripts/setup-workers.sh')"
 echo "  Smoke:      OK=${SM_OK} GAGAL=${SM_FAIL}"; printf '%s' "${SM_LINES}" | sed 's/^/              /'
 echo "  Log:        ${LOG_FILE}"
 echo "  Rollback:   ./scripts/rollback-release.sh ${DATE} api"

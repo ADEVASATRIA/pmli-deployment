@@ -11,7 +11,8 @@
 #    root or in /etc/cron.d, creates /etc/cron.d/pmli-scheduler (every minute,
 #    as WEB_USER).
 # 2. Queue worker: writes /etc/systemd/system/pmli-queue.service (queue:work on
-#    the `database` connection, queues cen,default, --timeout=120), then enable --now.
+#    the `database` connection, queues cen,pmli-v2,default (pmli-v2 = BE default DB_QUEUE),
+#    --timeout=120), then daemon-reload + enable --now; restart when the unit changed.
 #    retry_after of the queue connection (DB_QUEUE_RETRY_AFTER, default 90) must be > 120.
 # OWNER = owner of APP_DIR (as in update-api.sh). Never prints .env values
 # (only QUEUE_CONNECTION / CACHE_STORE, which are not secret).
@@ -98,7 +99,7 @@ Wants=network-online.target
 [Service]
 User=${WEB_USER}
 WorkingDirectory=${APP}
-ExecStart=${PHP_BIN} artisan queue:work database --queue=cen,default --sleep=3 --tries=3 --backoff=60 --max-time=3600 --memory=256 --timeout=120
+ExecStart=${PHP_BIN} artisan queue:work database --queue=cen,pmli-v2,default --sleep=3 --tries=3 --backoff=60 --max-time=3600 --memory=256 --timeout=120
 Restart=always
 RestartSec=5
 StandardOutput=journal
@@ -125,7 +126,8 @@ WAS_ACTIVE=0; sd is-active --quiet pmli-queue.service 2>/dev/null && WAS_ACTIVE=
 log_info "[3/4] systemd: daemon-reload, enable --now pmli-queue ..."
 do_it sd daemon-reload
 do_it sd enable --now pmli-queue.service
-if (( CHANGED && WAS_ACTIVE )); then do_it sd restart pmli-queue.service; fi
+if (( CHANGED && WAS_ACTIVE )); then log_info "Unit berubah -> restart pmli-queue (memakai daftar antrean baru)."; do_it sd restart pmli-queue.service; fi
+if (( ! DRY )) && ! grep -q -- '--queue=cen,pmli-v2,default' "${UNIT}" 2>/dev/null; then log_warn "${UNIT} belum memuat pmli-v2."; RC=1; fi
 
 WORKER_STATUS="(dry-run)"
 if (( ! DRY )); then

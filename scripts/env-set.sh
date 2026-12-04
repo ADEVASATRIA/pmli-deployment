@@ -9,10 +9,15 @@
 #         APP_DIR from env/api.env (else /var/www/pmli-backend).
 # API keys: FRONTEND_URL (https://..., no trailing slash)   DB_QUEUE_RETRY_AFTER (number > 120)
 #         MAIL_FROM_NAME   MAIL_FROM_ADDRESS (e-mail)   CACHE_STORE (database|file|redis|memcached)
-#         QUEUE_CONNECTION (database|redis|beanstalkd|sqs). Any other key is refused
+#         QUEUE_CONNECTION (database|redis|beanstalkd|sqs)   PAYMENT_SALES_EMAIL (e-mail)
+#         PAYMENT_COURSE_SALES_ENABLED (true|false)   DB_QUEUE (queue name, default pmli-v2;
+#         must be one of the worker's --queue list). Any other key is refused
 #         (secrets such as MAIL_PASSWORD / DB_* are edited by hand, never through this script).
 # --fe keys: FRONTEND_REPO_DIR (an existing git checkout) and FRONTEND_DIR (existing web root);
 #         absolute paths only. env/frontend.env is created from env/frontend.env.example if missing.
+#         VITE_SUPPORT_EMAIL (e-mail) is a BUILD variable: written to <FRONTEND_REPO_DIR>/.env.production.local
+#         (git-ignored, read by vite build; its backup goes to env/fe-env.production.local.bak-<ts>
+#         here, never into the FE repo); takes effect at the next frontend deploy.
 # Does:   backup the file -> <file>.bak-<timestamp> (same owner/mode), replace the line (or append
 #         it), print old -> new; API mode then runs `php artisan config:clear` as the .env owner.
 # =============================================================================
@@ -37,7 +42,7 @@ done
 (( POS == 2 )) || die "Usage: $0 [--fe] KEY VALUE [--app APP_DIR]"
 [[ -z "${APP_ARG}" || "${FE}" == "0" ]] || die "--app hanya untuk mode API (tanpa --fe)."
 
-QUOTE=0
+QUOTE=0; BAKBASE=""
 if (( FE )); then
   # --- frontend: env/frontend.env in the deployment repo ---------------------------------
   case "${KEY}" in
@@ -46,9 +51,23 @@ if (( FE )); then
       VALUE="${VALUE%/}"
       [[ -d "${VALUE}" ]] || die "Direktori tidak ada: ${VALUE}"
       if [[ "${KEY}" == "FRONTEND_REPO_DIR" ]]; then [[ -d "${VALUE}/.git" ]] || die "${VALUE} bukan repo git (.git tidak ada)."; fi ;;
-    *) die "Mode --fe hanya untuk: FRONTEND_REPO_DIR FRONTEND_DIR" ;;
+    VITE_SUPPORT_EMAIL)
+      [[ "${VALUE}" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || die "VITE_SUPPORT_EMAIL bukan alamat e-mail yang valid." ;;
+    *) die "Mode --fe hanya untuk: FRONTEND_REPO_DIR FRONTEND_DIR VITE_SUPPORT_EMAIL" ;;
   esac
-  ENVF="${REPO_DIR}/env/frontend.env"
+  if [[ "${KEY}" == VITE_* ]]; then
+    resolve_role fe
+    [[ -n "${FE_REPO}" && -d "${FE_REPO}/.git" ]] || die "Repo frontend tidak ditemukan. Perbaiki dulu: ./scripts/env-set.sh --fe FRONTEND_REPO_DIR <path-repo-frontend>"
+    ENVF="${FE_REPO}/.env.production.local"
+    # the backup must not land in the FE repo (a *.local.bak-* file would dirty its tree)
+    BAKBASE="${REPO_DIR}/env/fe-env.production.local"
+    if [[ ! -f "${ENVF}" ]]; then
+      : > "${ENVF}"; chmod 640 "${ENVF}"
+      log_ok "Dibuat ${ENVF} (git-ignored; dibaca vite build bersama .env.production)"
+    fi
+  else
+    ENVF="${REPO_DIR}/env/frontend.env"
+  fi
   if [[ ! -f "${ENVF}" ]]; then
     [[ -f "${ENVF}.example" ]] || die "Tidak ada ${ENVF} maupun contohnya."
     cp -- "${ENVF}.example" "${ENVF}"; chmod 600 "${ENVF}"
@@ -75,7 +94,14 @@ else
       [[ "${VALUE}" =~ ^(database|file|redis|memcached)$ ]] || die "CACHE_STORE harus salah satu: database, file, redis, memcached (bukan array/null)." ;;
     QUEUE_CONNECTION)
       [[ "${VALUE}" =~ ^(database|redis|beanstalkd|sqs)$ ]] || die "QUEUE_CONNECTION harus salah satu: database, redis, beanstalkd, sqs (bukan sync/null)." ;;
-    *) die "Key '${KEY}' tidak diizinkan. Yang boleh: FRONTEND_URL DB_QUEUE_RETRY_AFTER MAIL_FROM_NAME MAIL_FROM_ADDRESS CACHE_STORE QUEUE_CONNECTION  (frontend: --fe FRONTEND_REPO_DIR|FRONTEND_DIR)" ;;
+    PAYMENT_SALES_EMAIL)
+      [[ "${VALUE}" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || die "PAYMENT_SALES_EMAIL bukan alamat e-mail yang valid." ;;
+    PAYMENT_COURSE_SALES_ENABLED)
+      [[ "${VALUE}" =~ ^(true|false)$ ]] || die "PAYMENT_COURSE_SALES_ENABLED harus true atau false." ;;
+    DB_QUEUE)
+      [[ "${VALUE}" =~ ^[a-z0-9_-]+$ ]] || die "DB_QUEUE harus nama antrean (huruf kecil, angka, _ -), mis. pmli-v2."
+      [[ "${VALUE}" == "pmli-v2" ]] || log_warn "DB_QUEUE='${VALUE}' bukan pmli-v2: worker (setup-workers.sh) hanya memproses cen,pmli-v2,default." ;;
+    *) die "Key '${KEY}' tidak diizinkan. Yang boleh: FRONTEND_URL DB_QUEUE_RETRY_AFTER MAIL_FROM_NAME MAIL_FROM_ADDRESS CACHE_STORE QUEUE_CONNECTION PAYMENT_SALES_EMAIL PAYMENT_COURSE_SALES_ENABLED DB_QUEUE  (frontend: --fe FRONTEND_REPO_DIR|FRONTEND_DIR|VITE_SUPPORT_EMAIL)" ;;
   esac
   resolve_role api
   [[ -z "${APP_ARG}" ]] || APP="${APP_ARG%/}"
@@ -97,12 +123,13 @@ if (( QUOTE )); then NEWLINE="${KEY}=\"${VALUE}\""; else NEWLINE="${KEY}=${VALUE
 if [[ "${OLD}" == "${VALUE}" ]]; then log_ok "${KEY} sudah bernilai '${VALUE}'. Tidak ada perubahan."; exit 0; fi
 
 # --- backup, write in place (keeps owner/mode/inode), verify -----------------------------
-BAK="${ENVF}.bak-$(timestamp)"
-BN=1; while [[ -e "${BAK}" ]]; do BAK="${ENVF}.bak-$(timestamp)-${BN}"; BN=$((BN + 1)); done   # never overwrite an earlier backup
+BAKBASE="${BAKBASE:-${ENVF}}"
+BAK="${BAKBASE}.bak-$(timestamp)"
+BN=1; while [[ -e "${BAK}" ]]; do BAK="${BAKBASE}.bak-$(timestamp)-${BN}"; BN=$((BN + 1)); done   # never overwrite an earlier backup
 cpb "${ENVF}" "${BAK}"
 log_ok "Backup: ${BAK}"
 TMP="$(mktemp)"; trap 'rm -f -- "${TMP}"' EXIT
-printf '%s\n' "${ENV_TXT}" | awk -v k="${KEY}" -v line="${NEWLINE}" '
+{ if [[ -n "${ENV_TXT}" ]]; then printf '%s\n' "${ENV_TXT}"; fi; } | awk -v k="${KEY}" -v line="${NEWLINE}" '
   $0 ~ "^[[:space:]]*" k "=" { if (!done) { print line; done = 1 } ; next }
   { print }
   END { if (!done) print line }' > "${TMP}"
@@ -114,7 +141,8 @@ ENV_TXT="$(rd "${ENVF}")"
 log_ok "${KEY}: '${OLD:-<kosong>}' -> '${VALUE}'"
 
 if (( FE )); then
-  log_info "Selesai: ${ENVF} diperbarui; skrip berikutnya (deploy-release.sh, update-frontend.sh) memakai nilai ini."
+  if [[ "${KEY}" == VITE_* ]]; then log_info "Selesai: ${ENVF} diperbarui; berlaku pada build/deploy frontend berikutnya (deploy-release.sh <id> fe)."
+  else log_info "Selesai: ${ENVF} diperbarui; skrip berikutnya (deploy-release.sh, update-frontend.sh) memakai nilai ini."; fi
 else
   cd "${APP}"
   run_as php artisan config:clear || die ".env sudah diubah (backup: ${BAK}) tetapi config:clear GAGAL. Jalankan manual: cd ${APP} && php artisan config:clear"
