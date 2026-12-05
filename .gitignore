@@ -1,7 +1,12 @@
-# Real env files (secrets). Only *.env.example is tracked.
-env/*.env
+# Real env files (secrets). In env/ only the *.env.example templates are tracked.
+env/*
+!env/*.env.example
 *.env
 !*.env.example
+
+# Keys / certificates (DOKU SNAP keys live outside the repo, e.g. /var/www/keys/doku)
+*.pem
+*.key
 
 # Local / machine-specific
 *.local

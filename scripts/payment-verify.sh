@@ -9,11 +9,12 @@
 # sudo (refused as root); uses `sudo -n -u <app owner>` only when the app belongs to another user.
 # Log: ~/deploy-logs/payment-verify-<ts>.log
 #   1. every manifest migration is Ran            5. schedule:list has the 4 payment:* commands
-#   2. payment_methods: 4 rows, only bank_transfer 6. pmli-queue unit includes the pmli-v2 queue
-#      active                                     7. config payment.course_sales_enabled = false
+#   2. payment_methods: only bank_transfer active 6. pmli-queue unit includes the pmli-v2 queue
+#      (4 rows before 2026-12-05-2, 5 after)      7. config payment.course_sales_enabled = false
 #   3. payment_bank_accounts count (info)         8. jobs per queue pmli-v2/cen/default and
 #   4. permissions payment.view/update/verify/       failed_jobs (info)
-#      methods exist (guard sanctum)
+#      methods exist (guard sanctum)             9. (2026-12-05-2, DOKU SNAP) payments has columns api, channel,
+#                                                    va_number, external_id; payment_methods qris is_active=0
 # =============================================================================
 set -Eeuo pipefail
 export SYSTEMD_PAGER=cat PAGER=cat
@@ -68,6 +69,8 @@ else fail "migrate:status gagal: $(tail -n 1 <<<"${ST}" | cut -c1-120)"; fi
 PHP='$h = fn ($t) => Illuminate\Support\Facades\Schema::hasTable($t);
 if ($h("payment_methods")) {
   echo "PV methods_total=" . DB::table("payment_methods")->count() . "\n";
+  $q = DB::table("payment_methods")->where("code", "qris")->first();
+  echo "PV qris=" . ($q ? ($q->is_active ? "1" : "0") : "none") . "\n";
   echo "PV methods_active=" . DB::table("payment_methods")->where("is_active", true)->orderBy("code")->pluck("code")->implode(",") . "\n";
 } else { echo "PV methods_total=missing\n"; }
 echo "PV bank_accounts=" . ($h("payment_bank_accounts") ? DB::table("payment_bank_accounts")->count() : "missing") . "\n";
@@ -76,6 +79,8 @@ $have = DB::table("permissions")->where("guard_name", "sanctum")->whereIn("name"
 echo "PV perms_missing=" . implode(",", array_diff($want, $have)) . "\n";
 echo "PV course_sales=" . var_export(config("payment.course_sales_enabled"), true) . "\n";
 foreach (["pmli-v2", "cen", "default"] as $q) { echo "PV jobs_" . $q . "=" . ($h("jobs") ? DB::table("jobs")->where("queue", $q)->count() : "missing") . "\n"; }
+$S = Illuminate\Support\Facades\Schema::class;
+echo "PV snap_cols_missing=" . implode(",", $S::hasTable("payments") ? array_values(array_filter(["api", "channel", "va_number", "external_id"], fn ($c) => ! $S::hasColumn("payments", $c))) : ["payments"]) . "\n";
 echo "PV failed_jobs=" . ($h("failed_jobs") ? DB::table("failed_jobs")->count() : "missing") . "\n";'
 OUT="$(run_as timeout 60 php -d display_errors=stderr artisan tinker --execute="${PHP}" 2>&1 || true)"
 pv() { grep -E "^PV $1=" <<<"${OUT}" | tail -n 1 | cut -d= -f2-; }
@@ -83,8 +88,18 @@ if ! grep -q '^PV ' <<<"${OUT}"; then
   fail "query tinker gagal: $(tail -n 2 <<<"${OUT}" | tr '\n' ' ' | cut -c1-160)"
 else
   t="$(pv methods_total)"; a="$(pv methods_active)"
-  if [[ "${t}" == "4" && "${a}" == "bank_transfer" ]]; then ok "payment_methods: 4 baris, hanya bank_transfer aktif"
-  else fail "payment_methods: baris=${t:-?} aktif=${a:-<tidak ada>} (harus 4 baris, hanya bank_transfer aktif)"; fi
+  if [[ "${a}" == "bank_transfer" ]] && [[ "${t}" =~ ^[0-9]+$ ]] && (( t >= 4 )); then ok "payment_methods: ${t} baris, hanya bank_transfer aktif"
+  else fail "payment_methods: baris=${t:-?} aktif=${a:-<tidak ada>} (harus hanya bank_transfer aktif)"; fi
+  # DOKU SNAP groundwork (release 2026-12-05-2): checked only when that migration is part of the manifest
+  if grep -q 'add_snap_columns_to_payments_table' <<<"${MIGRATIONS}"; then
+    m="$(pv snap_cols_missing)"
+    if [[ -z "${m}" ]]; then ok "payments: kolom api, channel, va_number, external_id ada"; else fail "payments: kolom belum ada: ${m}"; fi
+    case "$(pv qris)" in
+      0) ok "payment_methods qris ada, is_active=0" ;;
+      1) fail "payment_methods qris AKTIF (harus nonaktif sampai go-live DOKU SNAP)" ;;
+      *) fail "payment_methods qris tidak ada" ;;
+    esac
+  fi
   info "payment_bank_accounts: $(pv bank_accounts) rekening$( [[ "$(pv bank_accounts)" == "0" ]] && echo ' (isi lewat admin Metode Pembayaran sebelum dibuka ke peserta)')"
   m="$(pv perms_missing)"
   if [[ -z "${m}" ]]; then ok "permission payment.view/update/verify/methods ada (sanctum)"

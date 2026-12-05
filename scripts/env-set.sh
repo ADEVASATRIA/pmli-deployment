@@ -11,7 +11,12 @@
 #         MAIL_FROM_NAME   MAIL_FROM_ADDRESS (e-mail)   CACHE_STORE (database|file|redis|memcached)
 #         QUEUE_CONNECTION (database|redis|beanstalkd|sqs)   PAYMENT_SALES_EMAIL (e-mail)
 #         PAYMENT_COURSE_SALES_ENABLED (true|false)   DB_QUEUE (queue name, default pmli-v2;
-#         must be one of the worker's --queue list). Any other key is refused
+#         must be one of the worker's --queue list)
+#         DOKU_SNAP_* (CLIENT_ID, CLIENT_SECRET [value never printed], PRIVATE_KEY_PATH,
+#         DOKU_PUBLIC_KEY_PATH, CHANNEL_ID, NOTIFICATION_PATH, VA_<BANK>, VA_<BANK>_PREFIX for
+#         BNI BRI MANDIRI BCA BSI PERMATA CIMB, QRIS_MERCHANT_ID, QRIS_TERMINAL_ID, QRIS_POSTAL_CODE)
+#         PAYMENT_STATUS_CHECK_{MIN_AGE,THROTTLE,SNAP_THROTTLE,NOW_THROTTLE}_SECONDS and
+#         DOKU_NOTIFICATION_MAX_AGE_SECONDS (numbers). Any other key is refused
 #         (secrets such as MAIL_PASSWORD / DB_* are edited by hand, never through this script).
 # --fe keys: FRONTEND_REPO_DIR (an existing git checkout) and FRONTEND_DIR (existing web root);
 #         absolute paths only. env/frontend.env is created from env/frontend.env.example if missing.
@@ -42,7 +47,7 @@ done
 (( POS == 2 )) || die "Usage: $0 [--fe] KEY VALUE [--app APP_DIR]"
 [[ -z "${APP_ARG}" || "${FE}" == "0" ]] || die "--app hanya untuk mode API (tanpa --fe)."
 
-QUOTE=0; BAKBASE=""
+QUOTE=0; BAKBASE=""; SECRET=0
 if (( FE )); then
   # --- frontend: env/frontend.env in the deployment repo ---------------------------------
   case "${KEY}" in
@@ -101,7 +106,21 @@ else
     DB_QUEUE)
       [[ "${VALUE}" =~ ^[a-z0-9_-]+$ ]] || die "DB_QUEUE harus nama antrean (huruf kecil, angka, _ -), mis. pmli-v2."
       [[ "${VALUE}" == "pmli-v2" ]] || log_warn "DB_QUEUE='${VALUE}' bukan pmli-v2: worker (setup-workers.sh) hanya memproses cen,pmli-v2,default." ;;
-    *) die "Key '${KEY}' tidak diizinkan. Yang boleh: FRONTEND_URL DB_QUEUE_RETRY_AFTER MAIL_FROM_NAME MAIL_FROM_ADDRESS CACHE_STORE QUEUE_CONNECTION PAYMENT_SALES_EMAIL PAYMENT_COURSE_SALES_ENABLED DB_QUEUE  (frontend: --fe FRONTEND_REPO_DIR|FRONTEND_DIR|VITE_SUPPORT_EMAIL)" ;;
+    DOKU_SNAP_CLIENT_SECRET)
+      SECRET=1
+      [[ "${VALUE}" =~ ^[A-Za-z0-9._~+/=-]+$ ]] || die "DOKU_SNAP_CLIENT_SECRET berisi karakter tidak terduga (spasi/kutip?)." ;;
+    DOKU_SNAP_CLIENT_ID|DOKU_SNAP_QRIS_MERCHANT_ID|DOKU_SNAP_QRIS_TERMINAL_ID)
+      [[ "${VALUE}" =~ ^[A-Za-z0-9._-]+$ ]] || die "${KEY} hanya boleh huruf, angka, . _ -" ;;
+    DOKU_SNAP_PRIVATE_KEY_PATH|DOKU_SNAP_DOKU_PUBLIC_KEY_PATH)
+      [[ "${VALUE}" =~ ^/[A-Za-z0-9._/-]+$ ]] || die "${KEY} harus path absolut (mis. /var/www/keys/doku/private.pem)."
+      [[ "${VALUE}" != "${REPO_DIR}"/* ]] || die "${KEY} tidak boleh di dalam repo deployment." ;;
+    DOKU_SNAP_CHANNEL_ID|DOKU_SNAP_QRIS_POSTAL_CODE|DOKU_SNAP_VA_BNI|DOKU_SNAP_VA_BRI|DOKU_SNAP_VA_MANDIRI|DOKU_SNAP_VA_BCA|DOKU_SNAP_VA_BSI|DOKU_SNAP_VA_PERMATA|DOKU_SNAP_VA_CIMB|DOKU_SNAP_VA_BNI_PREFIX|DOKU_SNAP_VA_BRI_PREFIX|DOKU_SNAP_VA_MANDIRI_PREFIX|DOKU_SNAP_VA_BCA_PREFIX|DOKU_SNAP_VA_BSI_PREFIX|DOKU_SNAP_VA_PERMATA_PREFIX|DOKU_SNAP_VA_CIMB_PREFIX)
+      [[ "${VALUE}" =~ ^[A-Za-z0-9_-]+$ ]] || die "${KEY} hanya boleh huruf/angka (tanpa spasi)." ;;
+    DOKU_SNAP_NOTIFICATION_PATH)
+      [[ "${VALUE}" =~ ^/[A-Za-z0-9/_.-]+$ ]] || die "${KEY} harus path URL yang diawali '/'." ;;
+    PAYMENT_STATUS_CHECK_MIN_AGE_SECONDS|PAYMENT_STATUS_CHECK_THROTTLE_SECONDS|PAYMENT_STATUS_CHECK_SNAP_THROTTLE_SECONDS|PAYMENT_STATUS_CHECK_NOW_THROTTLE_SECONDS|DOKU_NOTIFICATION_MAX_AGE_SECONDS)
+      [[ "${VALUE}" =~ ^[0-9]+$ ]] || die "${KEY} harus angka (detik)." ;;
+    *) die "Key '${KEY}' tidak diizinkan. Yang boleh: FRONTEND_URL DB_QUEUE_RETRY_AFTER MAIL_FROM_NAME MAIL_FROM_ADDRESS CACHE_STORE QUEUE_CONNECTION PAYMENT_SALES_EMAIL PAYMENT_COURSE_SALES_ENABLED DB_QUEUE DOKU_SNAP_* PAYMENT_STATUS_CHECK_*_SECONDS DOKU_NOTIFICATION_MAX_AGE_SECONDS  (frontend: --fe FRONTEND_REPO_DIR|FRONTEND_DIR|VITE_SUPPORT_EMAIL)" ;;
   esac
   resolve_role api
   [[ -z "${APP_ARG}" ]] || APP="${APP_ARG%/}"
@@ -120,7 +139,8 @@ fi
 ENV_TXT="$(rd "${ENVF}")" || die "Tidak bisa membaca ${ENVF}."
 OLD="$(envv "${KEY}")"
 if (( QUOTE )); then NEWLINE="${KEY}=\"${VALUE}\""; else NEWLINE="${KEY}=${VALUE}"; fi
-if [[ "${OLD}" == "${VALUE}" ]]; then log_ok "${KEY} sudah bernilai '${VALUE}'. Tidak ada perubahan."; exit 0; fi
+show() { if (( SECRET )); then [[ -n "$1" ]] && printf '<disembunyikan>' || printf '<kosong>'; else printf '%s' "${1:-<kosong>}"; fi; }
+if [[ "${OLD}" == "${VALUE}" ]]; then log_ok "${KEY} sudah bernilai '$(show "${VALUE}")'. Tidak ada perubahan."; exit 0; fi
 
 # --- backup, write in place (keeps owner/mode/inode), verify -----------------------------
 BAKBASE="${BAKBASE:-${ENVF}}"
@@ -137,8 +157,8 @@ DUPES="$(printf '%s\n' "${ENV_TXT}" | grep -cE "^[[:space:]]*${KEY}=" || true)"
 (( DUPES <= 1 )) || log_warn "${KEY} muncul ${DUPES}x di ${ENVF}; duplikat dihapus, satu baris tersisa."
 wr "${ENVF}" < "${TMP}" >/dev/null
 ENV_TXT="$(rd "${ENVF}")"
-[[ "$(envv "${KEY}")" == "${VALUE}" ]] || die "Verifikasi gagal: ${KEY} tidak bernilai '${VALUE}'. Pulihkan: cp -p ${BAK} ${ENVF}"
-log_ok "${KEY}: '${OLD:-<kosong>}' -> '${VALUE}'"
+[[ "$(envv "${KEY}")" == "${VALUE}" ]] || die "Verifikasi gagal: ${KEY} tidak bernilai '$(show "${VALUE}")'. Pulihkan: cp -p ${BAK} ${ENVF}"
+log_ok "${KEY}: '$(show "${OLD}")' -> '$(show "${VALUE}")'"
 
 if (( FE )); then
   if [[ "${KEY}" == VITE_* ]]; then log_info "Selesai: ${ENVF} diperbarui; berlaku pada build/deploy frontend berikutnya (deploy-release.sh <id> fe)."
