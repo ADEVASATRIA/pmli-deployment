@@ -16,13 +16,19 @@
 #         DOKU_PUBLIC_KEY_PATH, CHANNEL_ID, NOTIFICATION_PATH, VA_<BANK>, VA_<BANK>_PREFIX for
 #         BNI BRI MANDIRI BCA BSI PERMATA CIMB, QRIS_MERCHANT_ID, QRIS_TERMINAL_ID, QRIS_POSTAL_CODE)
 #         PAYMENT_STATUS_CHECK_{MIN_AGE,THROTTLE,SNAP_THROTTLE,NOW_THROTTLE}_SECONDS and
-#         DOKU_NOTIFICATION_MAX_AGE_SECONDS (numbers). Any other key is refused
+#         DOKU_NOTIFICATION_MAX_AGE_SECONDS (numbers)
+#         BRAND_NAME, BRAND_LOGO_URL (https), BRAND_PRIMARY_COLOR (#rrggbb), BRAND_SUPPORT_EMAIL,
+#         BRAND_ADDRESS, CEN_AUTO_CATCH_UP_DAYS (0-365), CEN_OPT_OUT_PATH (/path),
+#         CERTIFICATE_NUMBER_MIN_LENGTH (1-50), COURSE_CODE_MAX_DURATION_DAYS (1-3650),
+#         COURSE_CODE_ONLINE_LOCATION_PATTERN (PHP regex, stored in single quotes). Any other key is refused
 #         (secrets such as MAIL_PASSWORD / DB_* are edited by hand, never through this script).
 # --fe keys: FRONTEND_REPO_DIR (an existing git checkout) and FRONTEND_DIR (existing web root);
 #         absolute paths only. env/frontend.env is created from env/frontend.env.example if missing.
 #         VITE_SUPPORT_EMAIL (e-mail) is a BUILD variable: written to <FRONTEND_REPO_DIR>/.env.production.local
 #         (git-ignored, read by vite build; its backup goes to env/fe-env.production.local.bak-<ts>
 #         here, never into the FE repo); takes effect at the next frontend deploy.
+# Show:   ./scripts/env-set.sh --show KEY [KEY...] [--app APP_DIR]   (API .env, read-only; refuses keys
+#         containing SECRET, PASSWORD, KEY, TOKEN or starting with DB_; prints <kosong> for unset keys)
 # Does:   backup the file -> <file>.bak-<timestamp> (same owner/mode), replace the line (or append
 #         it), print old -> new; API mode then runs `php artisan config:clear` as the .env owner.
 # =============================================================================
@@ -33,6 +39,35 @@ REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 # shellcheck source=lib/common.sh
 source "${SCRIPT_DIR}/lib/common.sh"
 refuse_root env-set.sh "$@"
+
+# --- --show: print non-secret keys of the API .env (read-only) ------------------------------
+if [[ "${1:-}" == "--show" ]]; then
+  shift; SHOW_KEYS=(); APP_ARG=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --app) [[ $# -ge 2 ]] || die "--app needs a path"; APP_ARG="$2"; shift 2 ;;
+      -*) die "Unknown option: $1" ;;
+      *) SHOW_KEYS+=("$1"); shift ;;
+    esac
+  done
+  (( ${#SHOW_KEYS[@]} > 0 )) || die "Usage: $0 --show KEY [KEY...] [--app APP_DIR]"
+  for k in "${SHOW_KEYS[@]}"; do
+    [[ "${k}" =~ ^[A-Z][A-Z0-9_]*$ ]] || die "Nama key tidak valid: ${k}"
+    if [[ "${k}" =~ (SECRET|PASSWORD|KEY|TOKEN) || "${k}" == DB_* ]]; then die "Key '${k}' rahasia; tidak ditampilkan."; fi
+  done
+  resolve_role api
+  [[ -z "${APP_ARG}" ]] || APP="${APP_ARG%/}"
+  [[ -f "${APP}/.env" ]] || die "${APP}/.env tidak ada."
+  OWNER="$(owner_of "${APP}")"
+  if [[ "${OWNER}" != "$(id -un)" ]]; then require_sudo_n; fi
+  init_privs "${OWNER}"
+  ENV_TXT="$(run_as cat "${APP}/.env")" || die "Tidak bisa membaca ${APP}/.env."
+  for k in "${SHOW_KEYS[@]}"; do
+    if printf '%s\n' "${ENV_TXT}" | grep -qE "^[[:space:]]*${k}="; then v="$(envv "${k}")"; printf '%s=%s\n' "${k}" "${v:-<kosong>}"
+    else printf '%s=<tidak diset>\n' "${k}"; fi
+  done
+  exit 0
+fi
 
 KEY=""; VALUE=""; APP_ARG=""; POS=0; FE=0
 while [[ $# -gt 0 ]]; do
@@ -120,7 +155,30 @@ else
       [[ "${VALUE}" =~ ^/[A-Za-z0-9/_.-]+$ ]] || die "${KEY} harus path URL yang diawali '/'." ;;
     PAYMENT_STATUS_CHECK_MIN_AGE_SECONDS|PAYMENT_STATUS_CHECK_THROTTLE_SECONDS|PAYMENT_STATUS_CHECK_SNAP_THROTTLE_SECONDS|PAYMENT_STATUS_CHECK_NOW_THROTTLE_SECONDS|DOKU_NOTIFICATION_MAX_AGE_SECONDS)
       [[ "${VALUE}" =~ ^[0-9]+$ ]] || die "${KEY} harus angka (detik)." ;;
-    *) die "Key '${KEY}' tidak diizinkan. Yang boleh: FRONTEND_URL DB_QUEUE_RETRY_AFTER MAIL_FROM_NAME MAIL_FROM_ADDRESS CACHE_STORE QUEUE_CONNECTION PAYMENT_SALES_EMAIL PAYMENT_COURSE_SALES_ENABLED DB_QUEUE DOKU_SNAP_* PAYMENT_STATUS_CHECK_*_SECONDS DOKU_NOTIFICATION_MAX_AGE_SECONDS  (frontend: --fe FRONTEND_REPO_DIR|FRONTEND_DIR|VITE_SUPPORT_EMAIL)" ;;
+    BRAND_NAME|BRAND_ADDRESS)
+      QUOTE=1
+      (( ${#VALUE} <= 200 )) || die "${KEY} maksimal 200 karakter."
+      [[ "${VALUE}" =~ ^[A-Za-z0-9\ ._,\&@\(\)/:#+-]+$ ]] || die "${KEY} hanya boleh huruf, angka, spasi dan . _ , & @ ( ) / : # + -" ;;
+    BRAND_LOGO_URL)
+      [[ "${VALUE}" =~ ^https://[A-Za-z0-9._~:/?\&=%#@+-]+$ ]] || die "BRAND_LOGO_URL harus URL https:// (mis. https://lms.pmli.co.id/images/logo-pmli.png)." ;;
+    BRAND_PRIMARY_COLOR)
+      QUOTE=1   # '#' unquoted would start a comment in .env
+      [[ "${VALUE}" =~ ^#[0-9A-Fa-f]{6}$ ]] || die "BRAND_PRIMARY_COLOR harus warna hex #rrggbb (mis. #3f67ad)." ;;
+    BRAND_SUPPORT_EMAIL)
+      [[ "${VALUE}" =~ ^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$ ]] || die "BRAND_SUPPORT_EMAIL bukan alamat e-mail yang valid." ;;
+    CEN_AUTO_CATCH_UP_DAYS)
+      [[ "${VALUE}" =~ ^[0-9]+$ ]] && (( VALUE <= 365 )) || die "CEN_AUTO_CATCH_UP_DAYS harus angka 0-365." ;;
+    CEN_OPT_OUT_PATH)
+      [[ "${VALUE}" =~ ^/[a-z0-9/_-]+$ ]] || die "CEN_OPT_OUT_PATH harus path FE yang diawali '/', mis. /cen/berhenti-langganan." ;;
+    CERTIFICATE_NUMBER_MIN_LENGTH)
+      [[ "${VALUE}" =~ ^[0-9]+$ ]] && (( VALUE >= 1 && VALUE <= 50 )) || die "CERTIFICATE_NUMBER_MIN_LENGTH harus angka 1-50." ;;
+    COURSE_CODE_MAX_DURATION_DAYS)
+      [[ "${VALUE}" =~ ^[0-9]+$ ]] && (( VALUE >= 1 && VALUE <= 3650 )) || die "COURSE_CODE_MAX_DURATION_DAYS harus angka 1-3650." ;;
+    COURSE_CODE_ONLINE_LOCATION_PATTERN)
+      QUOTE=2   # single quotes: backslashes are kept literally
+      [[ "${VALUE}" != *"'"* && "${VALUE}" =~ ^/.+/[imsux]*$ ]] || die "COURSE_CODE_ONLINE_LOCATION_PATTERN harus regex PHP /.../flags tanpa tanda kutip tunggal."
+      php -r 'exit(@preg_match($argv[1], "") === false ? 1 : 0);' -- "${VALUE}" || die "COURSE_CODE_ONLINE_LOCATION_PATTERN bukan regex PHP yang valid." ;;
+    *) die "Key '${KEY}' tidak diizinkan. Yang boleh: FRONTEND_URL DB_QUEUE_RETRY_AFTER MAIL_FROM_NAME MAIL_FROM_ADDRESS CACHE_STORE QUEUE_CONNECTION PAYMENT_SALES_EMAIL PAYMENT_COURSE_SALES_ENABLED DB_QUEUE DOKU_SNAP_* PAYMENT_STATUS_CHECK_*_SECONDS DOKU_NOTIFICATION_MAX_AGE_SECONDS BRAND_* CEN_AUTO_CATCH_UP_DAYS CEN_OPT_OUT_PATH CERTIFICATE_NUMBER_MIN_LENGTH COURSE_CODE_MAX_DURATION_DAYS COURSE_CODE_ONLINE_LOCATION_PATTERN  (frontend: --fe FRONTEND_REPO_DIR|FRONTEND_DIR|VITE_SUPPORT_EMAIL)" ;;
   esac
   resolve_role api
   [[ -z "${APP_ARG}" ]] || APP="${APP_ARG%/}"
@@ -138,7 +196,7 @@ fi
 
 ENV_TXT="$(rd "${ENVF}")" || die "Tidak bisa membaca ${ENVF}."
 OLD="$(envv "${KEY}")"
-if (( QUOTE )); then NEWLINE="${KEY}=\"${VALUE}\""; else NEWLINE="${KEY}=${VALUE}"; fi
+case "${QUOTE}" in 1) NEWLINE="${KEY}=\"${VALUE}\"" ;; 2) NEWLINE="${KEY}='${VALUE}'" ;; *) NEWLINE="${KEY}=${VALUE}" ;; esac
 show() { if (( SECRET )); then [[ -n "$1" ]] && printf '<disembunyikan>' || printf '<kosong>'; else printf '%s' "${1:-<kosong>}"; fi; }
 if [[ "${OLD}" == "${VALUE}" ]]; then log_ok "${KEY} sudah bernilai '$(show "${VALUE}")'. Tidak ada perubahan."; exit 0; fi
 

@@ -13,6 +13,10 @@
 #   3. cen_notification_logs has event_ids,       7. CEN logs with status queued (info)
 #      subject, body_html, template_source
 #   4. Symfony HtmlSanitizer class loads (composer package symfony/html-sanitizer)
+#   8. (2026-12-06, only when the manifest has its migrations) tables cen_stage_dispatches,
+#      cen_opt_outs, cen_audit_logs; columns auto_reminders, auto_expired_notice, pic_lead_days
+#      (cen_course_settings) and trigger, stage_id (cen_notification_logs); default row of
+#      cen_course_settings has auto_reminders=0 and auto_expired_notice=0 (automatic CEN emails OFF).
 # =============================================================================
 set -Eeuo pipefail
 export SYSTEMD_PAGER=cat PAGER=cat
@@ -70,6 +74,14 @@ $want = ["event_ids", "subject", "body_html", "template_source"];
 $miss = $S::hasTable("cen_notification_logs") ? array_values(array_filter($want, fn ($c) => ! $S::hasColumn("cen_notification_logs", $c))) : $want;
 echo "PV cols_missing=" . implode(",", $miss) . "\n";
 echo "PV sanitizer=" . (class_exists(Symfony\Component\HtmlSanitizer\HtmlSanitizer::class) ? "1" : "0") . "\n";
+echo "PV qw_tables_missing=" . implode(",", array_values(array_filter(["cen_stage_dispatches", "cen_opt_outs", "cen_audit_logs"], fn ($t) => ! $S::hasTable($t)))) . "\n";
+$qc = [];
+foreach (["cen_course_settings" => ["auto_reminders", "auto_expired_notice", "pic_lead_days"], "cen_notification_logs" => ["trigger", "stage_id"]] as $t => $cs) {
+  foreach ($cs as $c) { if (! $S::hasTable($t) || ! $S::hasColumn($t, $c)) { $qc[] = "$t.$c"; } } }
+echo "PV qw_cols_missing=" . implode(",", $qc) . "\n";
+$d = ($S::hasTable("cen_course_settings") && $S::hasColumn("cen_course_settings", "auto_reminders") && $S::hasColumn("cen_course_settings", "auto_expired_notice"))
+  ? DB::table("cen_course_settings")->where("is_default", true)->first(["auto_reminders", "auto_expired_notice"]) : null;
+echo "PV qw_default=" . ($d ? ((int) $d->auto_reminders) . "," . ((int) $d->auto_expired_notice) : "none") . "\n";
 echo "PV failed_jobs=" . ($S::hasTable("failed_jobs") ? DB::table("failed_jobs")->count() : "missing") . "\n";
 echo "PV cen_queued=" . ($S::hasTable("cen_notification_logs") ? DB::table("cen_notification_logs")->where("status", "queued")->count() : "missing") . "\n";
 echo "PV cen_queued_old=" . ($S::hasTable("cen_notification_logs") ? DB::table("cen_notification_logs")->where("status", "queued")->where("created_at", "<", now()->subMinutes(15))->count() : "missing") . "\n";'
@@ -84,6 +96,18 @@ else
   else fail "cen_notification_logs belum punya kolom: ${m}"; fi
   if [[ "$(pv sanitizer)" == "1" ]]; then ok "class Symfony\\Component\\HtmlSanitizer\\HtmlSanitizer bisa dimuat"
   else fail "class Symfony HtmlSanitizer tidak bisa dimuat (composer install belum jalan? cd ${APP} && composer install --no-dev)"; fi
+  # 2026-12-06 (CEN quick wins): only when the manifest carries its migrations (older manifests unchanged)
+  if grep -q 'create_cen_audit_logs_table' <<<"${MIGRATIONS}"; then
+    m="$(pv qw_tables_missing)"
+    if [[ -z "${m}" ]]; then ok "tabel cen_stage_dispatches, cen_opt_outs, cen_audit_logs ada"; else fail "tabel belum ada: ${m}"; fi
+    m="$(pv qw_cols_missing)"
+    if [[ -z "${m}" ]]; then ok "kolom auto_reminders, auto_expired_notice, pic_lead_days, trigger, stage_id ada"; else fail "kolom belum ada: ${m}"; fi
+    case "$(pv qw_default)" in
+      0,0) ok "cen_course_settings baris default: auto_reminders=0, auto_expired_notice=0 (otomatis OFF)" ;;
+      none) fail "cen_course_settings baris default (is_default=1) tidak ada / kolom belum ada" ;;
+      *) fail "cen_course_settings baris default: auto_reminders,auto_expired_notice=$(pv qw_default) (harus 0,0 sampai PMLI setuju)" ;;
+    esac
+  fi
   info "failed_jobs: $(pv failed_jobs)"
   info "log CEN status queued: $(pv cen_queued) (lebih dari 15 menit: $(pv cen_queued_old); > 0 berarti worker tidak memproses)"
 fi

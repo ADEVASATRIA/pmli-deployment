@@ -176,13 +176,13 @@ if [[ "${ROLE}" == "fe" ]]; then
   pf_info "node $(run_as node -v 2>/dev/null || echo '?') / npm $(run_as npm -v 2>/dev/null || echo '?')"
   if [[ -n "${API_PROBE}" ]]; then
     # read-only: unauthenticated GET; the route exists only in the matching API release
-    # (exists -> 401/403 from auth, missing -> 404). Never blocks: the API may be unreachable from here.
+    # (exists -> 401/403 from auth or 422 from validation, missing -> 404). Never blocks: the API may be unreachable from here.
     API_BASE="$(run_as cat "${FE_REPO}/.env.production" "${FE_REPO}/.env.production.local" 2>/dev/null | sed -n 's/^[[:space:]]*VITE_API_BASE_URL=//p' | tail -n 1 | tr -d "\"'\r" || true)"
     API_BASE="${API_BASE%/}"
     if [[ "${API_BASE}" == http* ]]; then
       PC="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 -H 'Accept: application/json' "${API_BASE}${API_PROBE}" 2>/dev/null || true)"
       case "${PC}" in
-        401|403|200) pf_ok "API sudah di rilis ini (GET ${API_BASE}${API_PROBE} -> ${PC})" ;;
+        401|403|422|200) pf_ok "API sudah di rilis ini (GET ${API_BASE}${API_PROBE} -> ${PC})" ;;
         404) pf_fix "API BELUM di rilis ${DATE} (GET ${API_BASE}${API_PROBE} -> 404)" "deploy API dulu di API VM: ./scripts/deploy-release.sh ${DATE}" 0 ;;
         *) pf_info "status API tidak bisa dicek (GET ${API_BASE}${API_PROBE} -> ${PC}). Pastikan API ${DATE} sudah dideploy." ;;
       esac
